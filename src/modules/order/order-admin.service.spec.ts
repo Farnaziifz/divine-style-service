@@ -2,7 +2,7 @@ import { BadRequestException } from '@nestjs/common';
 import { OrderAdminService } from './order-admin.service';
 
 function makeService(order: any, items: any[]) {
-  const state = { items: items.map((i) => ({ ...i })), order: { ...order }, stock: new Map<string, number>() };
+  const state = { items: items.map((i) => ({ ...i })), order: { ...order }, stock: new Map<string, number>(), snapp: null as any };
   const tx: any = {
     order: {
       findFirst: jest.fn(async () => ({
@@ -35,6 +35,7 @@ function makeService(order: any, items: any[]) {
       }),
     },
     discountCode: { updateMany: jest.fn() },
+    paymentTransaction: { findFirst: jest.fn(async () => state.snapp ?? null) },
   };
   const prisma: any = { $transaction: (fn: any) => fn(tx) };
   return { svc: new OrderAdminService(prisma), state };
@@ -98,5 +99,20 @@ describe('OrderAdminService', () => {
     const res = await svc.deleteOrder('DV-1', true);
     expect(state.stock.size).toBe(0);
     expect(res.gatewayRefundDue).toBe(0);
+  });
+
+  it('blocks editing/deleting a settled Snapp Pay order (must go through the Snapp panel)', async () => {
+    const { svc, state } = makeService(baseOrder, items());
+    state.snapp = { gatewayStatus: 'SETTLE' };
+    await expect(svc.deleteItem('DV-1', 'i1', true)).rejects.toBeInstanceOf(BadRequestException);
+    await expect(svc.updateItem('DV-1', 'i1', { quantity: 1 } as any)).rejects.toBeInstanceOf(BadRequestException);
+    await expect(svc.updateOrder('DV-1', { shippingCost: 0 } as any)).rejects.toBeInstanceOf(BadRequestException);
+    await expect(svc.deleteOrder('DV-1', true)).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('allows edits once the Snapp Pay purchase is canceled at Snapp', async () => {
+    const { svc, state } = makeService(baseOrder, items());
+    state.snapp = null; // query filters gatewayStatus CANCEL out via the guard
+    await expect(svc.deleteItem('DV-1', 'i1', true)).resolves.toBeDefined();
   });
 });

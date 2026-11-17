@@ -706,20 +706,6 @@ export class BasketController {
     };
   }
 
-  /** Snapp Pay validates the mobile as `+98` followed by 10 digits (e.g. +989123456789). */
-  private toSnappMobile(raw: string | undefined): string {
-    let digits = String(raw ?? '').replace(/\D/g, '');
-    if (digits.startsWith('0098')) digits = digits.slice(4);
-    else if (digits.startsWith('98')) digits = digits.slice(2);
-    else if (digits.startsWith('0')) digits = digits.slice(1);
-    if (!/^\d{10}$/.test(digits)) {
-      throw new BadRequestException(
-        'شماره موبایل حساب شما برای پرداخت اسنپ‌پی معتبر نیست',
-      );
-    }
-    return `+98${digits}`;
-  }
-
   /**
    * Opens a Snapp Pay purchase for an already-created order: confirms Snapp
    * still offers installments for this amount, then requests the payment
@@ -760,7 +746,6 @@ export class BasketController {
 
     const eligibility = await this.snappPay.checkEligibility({
       amountRial: payload.amount,
-      paymentMethodTypes: settings.forcedPaymentMethodTypes,
     });
     if (!eligibility?.eligible) {
       throw new BadRequestException(
@@ -770,10 +755,9 @@ export class BasketController {
 
     const token = await this.snappPay.requestPaymentToken({
       payload,
-      mobile: this.toSnappMobile(params.mobile),
+      mobile: this.snappPay.toSnappMobile(params.mobile),
       returnURL: params.returnURL,
       transactionId: params.transactionId,
-      forcedPaymentMethodTypes: settings.forcedPaymentMethodTypes,
     });
     return {
       authority: token.paymentToken,

@@ -90,6 +90,22 @@ export class OrderAdminService {
     };
   }
 
+  /**
+   * سفارش اسنپ‌پیِ تسویه‌شده فقط از پنل اسنپ‌پی (لغو/ویرایش مبلغ) قابل تغییر است؛ ویرایش از این مسیر
+   * به اسنپ‌پی اطلاع داده نمی‌شود و دو طرف ناهماهنگ می‌شوند.
+   */
+  async assertNotSnappSettled(tx: Tx | PrismaService, orderId: string) {
+    const snapp = await tx.paymentTransaction.findFirst({
+      where: { orderId, provider: 'SNAPPPAY', status: 'PAID', isDeleted: false },
+      select: { gatewayStatus: true },
+    });
+    if (snapp && snapp.gatewayStatus !== 'CANCEL') {
+      throw new BadRequestException(
+        'این سفارش با اسنپ‌پی پرداخت شده است؛ لغو یا ویرایش مبلغ/آیتم‌ها فقط از بخش «اسنپ‌پی» در صفحهٔ سفارش ممکن است تا اسنپ‌پی هم مطلع شود.',
+      );
+    }
+  }
+
   /** سفارشِ در انتظار پرداخت هنوز دست درگاه است و مبلغش نباید عوض شود */
   private assertEditable(order: { paymentStatus: string }) {
     if (order.paymentStatus === 'PENDING') {
@@ -198,6 +214,9 @@ export class OrderAdminService {
     const result = await this.prisma.$transaction(async (tx) => {
       const order = await this.loadOrder(tx, orderCode);
       this.assertEditable(order);
+      if (dto.discountAmount !== undefined || dto.shippingCost !== undefined || dto.packagingCost !== undefined) {
+        await this.assertNotSnappSettled(tx, order.id);
+      }
       const before = this.snapshot(order);
 
       if (dto.shippingAddress !== undefined) {
@@ -221,6 +240,7 @@ export class OrderAdminService {
     const result = await this.prisma.$transaction(async (tx) => {
       const order = await this.loadOrder(tx, orderCode);
       this.assertEditable(order);
+      await this.assertNotSnappSettled(tx, order.id);
       const item = order.items.find((i) => i.id === itemId);
       if (!item) throw new NotFoundException('آیتم سفارش یافت نشد');
       const before = this.snapshot(order);
@@ -250,6 +270,7 @@ export class OrderAdminService {
     const result = await this.prisma.$transaction(async (tx) => {
       const order = await this.loadOrder(tx, orderCode);
       this.assertEditable(order);
+      await this.assertNotSnappSettled(tx, order.id);
       const item = order.items.find((i) => i.id === itemId);
       if (!item) throw new NotFoundException('آیتم سفارش یافت نشد');
       if (order.items.length <= 1) {
@@ -282,6 +303,7 @@ export class OrderAdminService {
           'سفارش در انتظار پرداخت است؛ تا پایان پرداخت (یا لغو خودکار) قابل حذف نیست.',
         );
       }
+      await this.assertNotSnappSettled(tx, order.id);
       const before = this.snapshot(order);
       const paid = order.paymentStatus === 'PAID';
 

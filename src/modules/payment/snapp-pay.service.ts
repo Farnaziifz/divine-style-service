@@ -2,17 +2,9 @@ import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { randomInt } from 'crypto';
 import { PrismaService } from '../shared/prisma/prisma.service';
 
-export type SnappPayMethodType = 'POSTPAID' | 'INSTALLMENT' | 'FINANCING';
-export const SNAPPPAY_METHOD_TYPES: SnappPayMethodType[] = [
-  'INSTALLMENT',
-  'POSTPAID',
-  'FINANCING',
-];
-
 /** Keys stored in SiteSetting — everything an admin may change without a deploy. */
 export const SNAPPPAY_SETTING_KEYS = {
   enabled: 'SNAPPPAY_ENABLED',
-  forcedMethods: 'SNAPPPAY_FORCED_METHODS',
   commissionType: 'SNAPPPAY_COMMISSION_TYPE',
 } as const;
 
@@ -20,7 +12,6 @@ export const SNAPPPAY_DEFAULT_COMMISSION_TYPE = 100;
 
 export type SnappPaySettings = {
   enabled: boolean;
-  forcedPaymentMethodTypes: SnappPayMethodType[];
   commissionType: number;
 };
 
@@ -120,24 +111,9 @@ export class SnappPayService {
     });
     const map = new Map(rows.map((r) => [r.key, r.value]));
 
-    let forced: SnappPayMethodType[] = [];
-    try {
-      const parsed = JSON.parse(map.get(SNAPPPAY_SETTING_KEYS.forcedMethods) ?? '[]');
-      if (Array.isArray(parsed)) {
-        forced = parsed
-          .map((x) => String(x).toUpperCase())
-          .filter((x): x is SnappPayMethodType =>
-            (SNAPPPAY_METHOD_TYPES as string[]).includes(x),
-          );
-      }
-    } catch {
-      // keep []
-    }
-
     const commission = Number(map.get(SNAPPPAY_SETTING_KEYS.commissionType));
     return {
       enabled: map.get(SNAPPPAY_SETTING_KEYS.enabled) === 'true',
-      forcedPaymentMethodTypes: Array.from(new Set(forced)),
       commissionType:
         Number.isInteger(commission) && commission > 0
           ? commission
@@ -154,10 +130,6 @@ export class SnappPayService {
       });
     await this.prisma.$transaction([
       upsert(SNAPPPAY_SETTING_KEYS.enabled, String(next.enabled)),
-      upsert(
-        SNAPPPAY_SETTING_KEYS.forcedMethods,
-        JSON.stringify(next.forcedPaymentMethodTypes),
-      ),
       upsert(SNAPPPAY_SETTING_KEYS.commissionType, String(next.commissionType)),
     ]);
     return this.getSettings();
@@ -225,7 +197,13 @@ export class SnappPayService {
   private async call<T = any>(
     method: 'GET' | 'POST',
     path: string,
-    opts: { body?: unknown; query?: Record<string, string>; timeoutMs?: number } = {},
+    opts: {
+      body?: unknown;
+      query?: Record<string, string>;
+      timeoutMs?: number;
+      /** Irreversible calls (cancel/update): only an explicit `successful: true` counts. */
+      requireSuccess?: boolean;
+    } = {},
   ): Promise<T> {
     const token = await this.fetchAccessToken();
     const qs = opts.query ? `?${new URLSearchParams(opts.query).toString()}` : '';
@@ -242,7 +220,11 @@ export class SnappPayService {
       opts.timeoutMs,
     );
     const json: any = await res.json().catch(() => null);
-    if (!res.ok || json?.successful === false) {
+    if (
+      !res.ok ||
+      json?.successful === false ||
+      (opts.requireSuccess && json?.successful !== true)
+    ) {
       const message =
         json?.errorData?.message ||
         json?.message ||
@@ -264,7 +246,6 @@ export class SnappPayService {
 
   async checkEligibility(params: {
     amountRial: number;
-    paymentMethodTypes?: SnappPayMethodType[];
   }): Promise<{ eligible: boolean; title_message?: string; description?: string }> {
     if (this.isMockMode()) {
       const eligible = params.amountRial >= 400_000 && params.amountRial <= 100_000_000;
@@ -274,11 +255,10 @@ export class SnappPayService {
         description: 'حالت تست — پرداخت واقعی انجام نمی‌شود',
       };
     }
-    const query: Record<string, string> = { amount: String(params.amountRial) };
-    if (params.paymentMethodTypes?.length) {
-      query.paymentMethodTypes = params.paymentMethodTypes.join(',');
-    }
-    return this.call('GET', '/api/online/offer/v1/eligible', { query });
+    // Snapp Pay support asked us never to send paymentMethodTypes.
+    return this.call('GET', '/api/online/offer/v1/eligible', {
+      query: { amount: String(params.amountRial) },
+    });
   }
 
   async requestPaymentToken(params: {
@@ -286,7 +266,6 @@ export class SnappPayService {
     mobile: string;
     returnURL: string;
     transactionId: string;
-    forcedPaymentMethodTypes?: SnappPayMethodType[];
   }): Promise<{ paymentToken: string; paymentPageUrl: string | null; isMock: boolean }> {
     if (this.isMockMode()) {
       return {
@@ -304,9 +283,7 @@ export class SnappPayService {
           mobile: params.mobile,
           returnURL: params.returnURL,
           transactionId: params.transactionId,
-          ...(params.forcedPaymentMethodTypes?.length
-            ? { forcedPaymentMethodTypes: params.forcedPaymentMethodTypes }
-            : {}),
+          // forcedPaymentMethodTypes is intentionally never sent (Snapp Pay support).
         },
       },
     );
@@ -344,14 +321,25 @@ export class SnappPayService {
 
   async cancel(paymentToken: string): Promise<void> {
     if (this.isMockMode()) return;
-    await this.call('POST', '/api/online/payment/v1/cancel', { body: { paymentToken } });
+    const res = await this.call<{ transactionId?: string }>(
+      'POST',
+      '/api/online/payment/v1/cancel',
+      { body: { paymentToken }, requireSuccess: true },
+    );
+    this.logger.log(`Snapp Pay cancel ok: ${JSON.stringify(res)}`);
   }
 
-  async update(paymentToken: string, payload: SnappPayOrderPayload): Promise<void> {
+  async update(
+    paymentToken: string,
+    payload: SnappPayOrderPayload,
+    mobile: string,
+  ): Promise<void> {
     if (this.isMockMode()) return;
-    await this.call('POST', '/api/online/payment/v1/update', {
-      body: { ...payload, paymentToken },
+    const res = await this.call('POST', '/api/online/payment/v1/update', {
+      body: { ...payload, mobile, paymentToken },
+      requireSuccess: true,
     });
+    this.logger.log(`Snapp Pay update ok: ${JSON.stringify(res)}`);
   }
 
   /**
@@ -399,6 +387,20 @@ export class SnappPayService {
   }
 
   // --------------------------------------------------------------- helpers
+
+  /** Snapp Pay validates the mobile as `+98` followed by 10 digits (e.g. +989123456789). */
+  toSnappMobile(raw: string | undefined | null): string {
+    let digits = String(raw ?? '').replace(/\D/g, '');
+    if (digits.startsWith('0098')) digits = digits.slice(4);
+    else if (digits.startsWith('98')) digits = digits.slice(2);
+    else if (digits.startsWith('0')) digits = digits.slice(1);
+    if (!/^\d{10}$/.test(digits)) {
+      throw new BadRequestException(
+        'شماره موبایل حساب شما برای پرداخت اسنپ‌پی معتبر نیست',
+      );
+    }
+    return `+98${digits}`;
+  }
 
   /** 9-digit numeric id: docs require 5–10 digits, unique per purchase. */
   async generateTransactionId(): Promise<string> {
@@ -483,7 +485,8 @@ export class SnappPayService {
         {
           cartId: Number(order.orderCode.replace(/\D/g, '').slice(-9)) || 1,
           cartItems,
-          isShipmentIncluded: false,
+          // Snapp Pay support: always true.
+          isShipmentIncluded: true,
           isTaxIncluded: true,
           shippingAmount,
           taxAmount: 0,

@@ -133,6 +133,19 @@ export class OrderController {
       where.OR = [
         { orderCode: { contains: query, mode: 'insensitive' } },
         { orderCode: { endsWith: query, mode: 'insensitive' } },
+        // Snapp Pay transaction_id (the id shown to the customer on the result page)
+        ...(this.canReadAllOrders(req.user)
+          ? [
+              {
+                payments: {
+                  some: {
+                    isDeleted: false,
+                    gatewayTransactionId: { contains: query },
+                  },
+                },
+              },
+            ]
+          : []),
       ];
     }
 
@@ -537,6 +550,9 @@ export class OrderController {
 
     if (dto.status === OrderStatus.PAID && order.paymentStatus !== 'PAID') {
       throw new BadRequestException('Cannot set PAID when payment is not PAID');
+    }
+    if (dto.status === OrderStatus.CANCELED) {
+      await this.orderAdmin.assertNotSnappSettled(this.prisma, order.id);
     }
 
     const updated = await this.prisma.order.update({

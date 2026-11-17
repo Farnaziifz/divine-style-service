@@ -4,7 +4,6 @@ import {
   ArrayNotEmpty,
   IsArray,
   IsBoolean,
-  IsIn,
   IsInt,
   IsOptional,
   IsUUID,
@@ -18,12 +17,6 @@ export class UpdateSnappPaySettingsDto {
   @IsBoolean()
   enabled?: boolean;
 
-  @ApiPropertyOptional({ example: ['INSTALLMENT'] })
-  @IsOptional()
-  @IsArray()
-  @IsIn(['POSTPAID', 'INSTALLMENT', 'FINANCING'], { each: true })
-  forcedPaymentMethodTypes?: Array<'POSTPAID' | 'INSTALLMENT' | 'FINANCING'>;
-
   @ApiPropertyOptional({ example: 100 })
   @IsOptional()
   @Type(() => Number)
@@ -36,6 +29,11 @@ export class CancelSnappPayDto {
   @ApiProperty({ description: 'Must be true — the admin confirmed this irreversible action' })
   @IsBoolean()
   confirm: boolean;
+
+  @ApiPropertyOptional({ description: 'Put the order items back into stock (default true)' })
+  @IsOptional()
+  @IsBoolean()
+  returnToStock?: boolean;
 }
 
 export class UpdateSnappPayItemDto {
@@ -54,6 +52,11 @@ export class UpdateSnappPayOrderDto {
   @ApiProperty()
   @IsBoolean()
   confirm: boolean;
+
+  @ApiPropertyOptional({ description: 'Put the removed quantities back into stock (default true)' })
+  @IsOptional()
+  @IsBoolean()
+  returnToStock?: boolean;
 
   @ApiProperty({ type: [UpdateSnappPayItemDto] })
   @IsArray()

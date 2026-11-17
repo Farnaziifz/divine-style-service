@@ -971,7 +971,10 @@ export class PaymentController {
   ) {
     const frontendUrl = process.env.FRONTEND_URL ?? 'http://localhost:3000';
     const language = lang || 'fa';
-    const failedUrl = `${frontendUrl}/${language}/payment/failed`;
+    const rawTransactionId = String(body?.transactionId ?? '').trim();
+    const failedUrl = `${frontendUrl}/${language}/payment/failed${
+      rawTransactionId ? `?transactionId=${encodeURIComponent(rawTransactionId)}` : ''
+    }`;
     const resultUrl = (orderCode: string) =>
       `${frontendUrl}/${language}/payment/result/${encodeURIComponent(orderCode)}`;
     // Snapp Pay POSTs the browser here; 303 turns the follow-up into a GET.

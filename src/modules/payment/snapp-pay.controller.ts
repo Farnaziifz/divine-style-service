@@ -13,6 +13,7 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AuthGuard } from '@nestjs/passport';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../shared/prisma/prisma.service';
 import {
   CancelSnappPayDto,
@@ -76,7 +77,6 @@ export class SnappPayController {
     try {
       const res = await this.snappPay.checkEligibility({
         amountRial: amountToman * 10,
-        paymentMethodTypes: settings.forcedPaymentMethodTypes,
       });
       return {
         enabled: true,
@@ -115,8 +115,6 @@ export class SnappPayController {
     const current = await this.snappPay.getSettings();
     const settings = await this.snappPay.saveSettings({
       enabled: dto.enabled ?? current.enabled,
-      forcedPaymentMethodTypes:
-        dto.forcedPaymentMethodTypes ?? current.forcedPaymentMethodTypes,
       commissionType: dto.commissionType ?? current.commissionType,
     });
     return { settings };
@@ -156,11 +154,9 @@ export class SnappPayController {
     if (!Number.isFinite(amountToman) || amountToman <= 0) {
       throw new BadRequestException('مبلغ نامعتبر است');
     }
-    const settings = await this.snappPay.getSettings();
     try {
       const res = await this.snappPay.checkEligibility({
         amountRial: amountToman * 10,
-        paymentMethodTypes: settings.forcedPaymentMethodTypes,
       });
       return { ok: true, ...res };
     } catch (e: any) {
@@ -170,12 +166,31 @@ export class SnappPayController {
 
   // ----------------------------------------------------- per-transaction ops
 
+  /** Adds the given quantities back to variant stock (summed per variant). */
+  private async restock(
+    db: Prisma.TransactionClient,
+    lines: Array<{ productVariantId: string; quantity: number }>,
+  ) {
+    const byVariant = new Map<string, number>();
+    for (const l of lines) {
+      if (l.quantity <= 0) continue;
+      byVariant.set(l.productVariantId, (byVariant.get(l.productVariantId) ?? 0) + l.quantity);
+    }
+    for (const [id, qty] of byVariant) {
+      await db.productVariant.updateMany({
+        where: { id, isDeleted: false },
+        data: { stock: { increment: qty } },
+      });
+    }
+  }
+
   private async loadSnappTransaction(paymentTransactionId: string) {
     const tx = await this.prisma.paymentTransaction.findFirst({
       where: { id: paymentTransactionId, provider: 'SNAPPPAY', isDeleted: false },
       include: {
         order: {
           include: {
+            user: { select: { mobile: true } },
             items: {
               where: { isDeleted: false },
               orderBy: { id: 'asc' },
@@ -234,21 +249,40 @@ export class SnappPayController {
       throw new BadRequestException('این تراکنش قبلاً لغو شده است');
     }
 
+    // Throws unless Snapp answers `successful: true` — then nothing below runs
+    // and our side stays untouched, as Snapp Pay support asked.
     await this.snappPay.cancel(tx.authority);
+    const after = await this.snappPay.getStatus(tx.authority).catch(() => null);
+    if (after && !this.snappPay.isMockMode() && after.status !== 'CANCEL') {
+      throw new BadRequestException(
+        `اسنپ‌پی تأیید لغو را برنگرداند (وضعیت: ${after.status}) — تغییری در سفارش اعمال نشد`,
+      );
+    }
 
     await this.prisma.$transaction(async (db) => {
       await db.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${orderSettleLockKey(tx.orderId)}))`;
-      await db.paymentTransaction.update({
-        where: { id: tx.id },
+      // Claim the cancel exactly once so a double click can't restock twice.
+      const claimed = await db.paymentTransaction.updateMany({
+        where: {
+          id: tx.id,
+          OR: [{ gatewayStatus: null }, { gatewayStatus: { not: 'CANCEL' } }],
+        },
         data: { gatewayStatus: 'CANCEL' },
       });
       await db.order.update({
         where: { id: tx.orderId },
         data: { orderStatus: 'CANCELED' },
       });
+      if (claimed.count > 0 && dto.returnToStock !== false) {
+        await this.restock(db, tx.order.items);
+      }
     });
 
-    return { gatewayStatus: 'CANCEL', orderStatus: 'CANCELED' };
+    return {
+      gatewayStatus: 'CANCEL',
+      orderStatus: 'CANCELED',
+      returnedToStock: dto.returnToStock !== false,
+    };
   }
 
   /**
@@ -318,7 +352,12 @@ export class SnappPayController {
       settings.commissionType,
     );
 
-    await this.snappPay.update(tx.authority, payload);
+    // Throws unless Snapp answers `successful: true` — our DB is only touched after.
+    await this.snappPay.update(
+      tx.authority,
+      payload,
+      this.snappPay.toSnappMobile(order.user?.mobile),
+    );
 
     await this.prisma.$transaction(async (db) => {
       await db.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${orderSettleLockKey(tx.orderId)}))`;
@@ -333,6 +372,15 @@ export class SnappPayController {
               : { quantity: qty },
         });
       }
+      if (dto.returnToStock !== false) {
+        await this.restock(
+          db,
+          order.items.map((item) => ({
+            productVariantId: item.productVariantId,
+            quantity: item.quantity - (newQty.get(item.id) ?? item.quantity),
+          })),
+        );
+      }
       await db.order.update({
         where: { id: tx.orderId },
         data: { totalAmount: newSubtotal, payableAmount: newPayable },
@@ -343,6 +391,10 @@ export class SnappPayController {
       });
     });
 
-    return { payableAmount: newPayable, reduction };
+    return {
+      payableAmount: newPayable,
+      reduction,
+      returnedToStock: dto.returnToStock !== false,
+    };
   }
 }
