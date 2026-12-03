@@ -26,6 +26,7 @@ import { ReferralModule } from './modules/referral/referral.module';
 import { WalletModule } from './modules/wallet/wallet.module';
 import { EventModule } from './modules/event/event.module';
 import { StyleGameModule } from './modules/style-game/style-game.module';
+import { ClosetModule } from './modules/closet/closet.module';
 
 @Module({
   imports: [
@@ -60,6 +61,7 @@ import { StyleGameModule } from './modules/style-game/style-game.module';
     WalletModule,
     EventModule,
     StyleGameModule,
+    ClosetModule,
   ],
   controllers: [AppController],
   providers: [

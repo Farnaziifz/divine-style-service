@@ -49,6 +49,11 @@ model User {
   directMessages            DirectMessage[]            @relation("DirectMessageAuthor")
   offlineSales              OfflineSale[]              @relation("OfflineSaleCreatedBy")
   purchasedOfflineSales     OfflineSale[]              @relation("OfflineSaleCustomer")
+  closetItems               ClosetItem[]
+  closetOutfits             ClosetOutfit[]
+  closetCalendarEntries     ClosetCalendarEntry[]
+  /// کانال اولین ثبت‌نام: WEB (سایت) یا APP (اپلیکیشن). هر دو یک حساب واحد دیواین هستند.
+  signupSource              String?
   createdAt                 DateTime                   @default(now())
   updatedAt                 DateTime                   @updatedAt
   isDeleted                 Boolean                    @default(false)
@@ -404,6 +409,8 @@ model Product {
   // آخرین باری که به دلیل صفر شدن موجودی، پیامک اطلاع‌رسانی برای مدیر ارسال شد.
   // با برگشتن موجودی به حالت مثبت، دوباره null می‌شود تا دفعهٔ بعد که ناموجود شد هشدار تازه بره.
   outOfStockNotifiedAt DateTime?
+
+  closetItems ClosetItem[]
 }
 
 enum ContentEntryType {
@@ -1215,4 +1222,155 @@ model StyleGameSession {
   updatedAt DateTime @updatedAt
 
   @@index([userId])
+}
+
+
+// ----------------------
+// Digital closet (کمد دیجیتال) — اپ divine-app
+// ----------------------
+
+enum ClosetCategory {
+  TOP
+  BOTTOM
+  DRESS
+  MANTO
+  OUTERWEAR
+  SHOES
+  BAG
+  SCARF
+  JEWELRY
+  ACCESSORY
+  OTHER
+}
+
+enum ClosetSeason {
+  SPRING
+  SUMMER
+  AUTUMN
+  WINTER
+}
+
+enum ClosetItemSource {
+  UPLOAD // کاربر عکس گرفته/آپلود کرده
+  DIVINE_ORDER // از سفارش‌های قبلی دیواین وارد شده
+}
+
+enum ClosetImageStatus {
+  PENDING // در صف حذف پس‌زمینه
+  PROCESSING
+  READY // عکس استودیویی آماده است
+  FAILED // پردازش ناموفق؛ عکس اصلی (کوچک‌شده) جایگزین شده
+}
+
+enum ClosetEntryStatus {
+  PLANNED
+  WORN
+}
+
+model ClosetItem {
+  id     String @id @default(uuid()) @db.Uuid
+  userId String @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  name          String?
+  /// null = هنوز دسته‌بندی نشده (کاربر انتخاب نکرده و AI هم تشخیص نداده)
+  category      ClosetCategory?
+  colors        String[]        @default([])
+  seasons       ClosetSeason[]  @default([])
+  occasions     String[]        @default([])
+  brand         String?
+  size          String?
+  /// تومان
+  purchasePrice Int?
+  purchasedAt   DateTime?
+  notes         String?
+
+  source      ClosetItemSource @default(UPLOAD)
+  productId   String?          @db.Uuid
+  product     Product?         @relation(fields: [productId], references: [id], onDelete: SetNull)
+  orderItemId String?          @db.Uuid
+
+  /// عکس اصلی (کوچک‌شده) — خصوصی، فقط مالک/استف
+  originalImageUrl    String?
+  /// عکس استودیویی (بدون پس‌زمینه) — با نام غیرقابل‌حدس، قابل کش
+  imageUrl            String?
+  thumbUrl            String?
+  imageStatus         ClosetImageStatus @default(PENDING)
+  imageAttempts       Int               @default(0)
+  imageError          String?
+  processingStartedAt DateTime?
+  processedAt         DateTime?
+  aiTagged            Boolean           @default(false)
+
+  isFavorite Boolean   @default(false)
+  wearCount  Int       @default(0)
+  lastWornAt DateTime?
+
+  outfitItems ClosetOutfitItem[]
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  isDeleted Boolean   @default(false)
+  deletedAt DateTime?
+
+  @@unique([userId, orderItemId])
+  @@index([userId, isDeleted, createdAt])
+  @@index([userId, category])
+  @@index([imageStatus, createdAt])
+  @@index([createdAt])
+}
+
+model ClosetOutfit {
+  id         String         @id @default(uuid()) @db.Uuid
+  userId     String         @db.Uuid
+  user       User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name       String
+  occasion   String?
+  seasons    ClosetSeason[] @default([])
+  notes      String?
+  isFavorite Boolean        @default(false)
+
+  items   ClosetOutfitItem[]
+  entries ClosetCalendarEntry[]
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  isDeleted Boolean   @default(false)
+  deletedAt DateTime?
+
+  @@index([userId, isDeleted, createdAt])
+}
+
+model ClosetOutfitItem {
+  id       String       @id @default(uuid()) @db.Uuid
+  outfitId String       @db.Uuid
+  outfit   ClosetOutfit @relation(fields: [outfitId], references: [id], onDelete: Cascade)
+  itemId   String       @db.Uuid
+  item     ClosetItem   @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  position Int          @default(0)
+
+  @@unique([outfitId, itemId])
+  @@index([itemId])
+}
+
+/// تقویم استایل: برنامه‌ریزی/ثبت ست پوشیده‌شده در یک روز
+model ClosetCalendarEntry {
+  id            String            @id @default(uuid()) @db.Uuid
+  userId        String            @db.Uuid
+  user          User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  date          DateTime          @db.Date
+  outfitId      String            @db.Uuid
+  outfit        ClosetOutfit      @relation(fields: [outfitId], references: [id], onDelete: Cascade)
+  status        ClosetEntryStatus @default(PLANNED)
+  note          String?
+  /// وقتی WORN شد و شمارندهٔ استفادهٔ لباس‌ها اعمال شد (برای idempotent بودن)
+  wornAppliedAt DateTime?
+  /// اسنپ‌شات لباس‌های ست در لحظهٔ WORN شدن؛ برای برگشت دقیق شمارنده حتی اگر ست بعداً ویرایش شود
+  itemIds       String[]          @default([])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, date, outfitId])
+  @@index([userId, date])
 }

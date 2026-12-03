@@ -26,11 +26,23 @@ import { AuthGuard } from '@nestjs/passport';
 import { JwtService } from '@nestjs/jwt';
 import { MinioService } from '../shared/minio/minio.service';
 import { PrismaService } from '../shared/prisma/prisma.service';
+import {
+  CLOSET_FOLDER_ITEMS,
+  CLOSET_FOLDER_ORIGINALS,
+  CLOSET_FOLDER_THUMBS,
+} from '../closet/closet.constants';
+import { getJwtAccessSecret } from '../auth/jwt-secrets';
 
 const MAX_IMAGE_SIZE_BYTES = 3 * 1024 * 1024;
 
 // این پوشه‌ها فایل‌های خصوصی چت مستقیم هستن — فقط طرفین همون گفتگو یا استف باید ببینن‌شون
-const PRIVATE_FOLDERS = new Set(['direct-images', 'direct-audio']);
+const PRIVATE_FOLDERS = new Set([
+  'direct-images',
+  'direct-audio',
+  CLOSET_FOLDER_ORIGINALS,
+]);
+// عکس‌های پردازش‌شدهٔ کمد: نام UUID غیرقابل‌حدس و تغییرناپذیر → کش بلندمدت (CDN/مرورگر)
+const IMMUTABLE_PUBLIC_FOLDERS = new Set([CLOSET_FOLDER_ITEMS, CLOSET_FOLDER_THUMBS]);
 const SAFE_FOLDER = /^[A-Za-z0-9_-]+$/;
 const SAFE_FILENAME = /^[A-Za-z0-9_-]+\.[A-Za-z0-9]+$/;
 
@@ -49,7 +61,7 @@ export class UploadController {
     const token = authHeader.slice(7);
     try {
       const payload = await this.jwtService.verifyAsync(token, {
-        secret: 'secretKey', // TODO: Use env variable
+        secret: getJwtAccessSecret(),
       });
       return this.prisma.user.findUnique({ where: { id: payload.sub } });
     } catch {
@@ -116,12 +128,20 @@ export class UploadController {
       const isStaff = user?.role === 'ADMIN' || user?.role === 'OPERATOR';
       if (!user) throw new ForbiddenException();
       if (!isStaff) {
-        const message = await this.prisma.directMessage.findFirst({
-          where: { attachmentUrl: `/upload/${key}` },
-          select: { conversation: { select: { userId: true } } },
-        });
-        if (!message || message.conversation.userId !== user.id) {
-          throw new ForbiddenException();
+        if (folder === CLOSET_FOLDER_ORIGINALS) {
+          const owned = await this.prisma.closetItem.findFirst({
+            where: { originalImageUrl: `/upload/${key}`, userId: user.id },
+            select: { id: true },
+          });
+          if (!owned) throw new ForbiddenException();
+        } else {
+          const message = await this.prisma.directMessage.findFirst({
+            where: { attachmentUrl: `/upload/${key}` },
+            select: { conversation: { select: { userId: true } } },
+          });
+          if (!message || message.conversation.userId !== user.id) {
+            throw new ForbiddenException();
+          }
         }
       }
     }
@@ -129,6 +149,9 @@ export class UploadController {
     const { stream, contentType } = await this.minioService.getFileStream(key);
     res.set({
       'Content-Type': contentType,
+      ...(IMMUTABLE_PUBLIC_FOLDERS.has(folder) && {
+        'Cache-Control': 'public, max-age=31536000, immutable',
+      }),
     });
     return new StreamableFile(stream);
   }

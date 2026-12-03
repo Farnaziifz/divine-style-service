@@ -11,6 +11,7 @@ import { WELCOME_TIERS } from '../discount/welcome-tier.rules';
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcrypt';
 import * as dns from 'node:dns';
+import { getJwtAccessSecret, getJwtRefreshSecret } from './jwt-secrets';
 
 @Injectable()
 export class AuthService {
@@ -430,7 +431,11 @@ export class AuthService {
     return { message: 'کد تایید ارسال شد', expiresAt };
   }
 
-  async verifyOtp(mobile: string, code: string) {
+  async verifyOtp(
+    mobile: string,
+    code: string,
+    source?: 'WEB' | 'APP',
+  ) {
     this.assertOtpAttemptsAllowed(mobile);
 
     // 1. Find OTP record
@@ -460,6 +465,8 @@ export class AuthService {
       user = await this.prisma.user.create({
         data: {
           mobile,
+          // سایت و اپ هر دو همین جدول User را می‌سازند؛ source فقط برای آمار ادمین است
+          signupSource: source ?? null,
         },
       });
       void this.issueWelcomeDiscount(user.id, user.mobile);
@@ -474,10 +481,14 @@ export class AuthService {
       where: { id: otpRecord.id },
     });
 
+    // هش رمز و refresh token هرگز نباید به کلاینت برگردد
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    const { password, hashedRefreshToken, ...safeUser } = user;
+
     return {
       accessToken: tokens.accessToken,
       refreshToken: tokens.refreshToken,
-      user,
+      user: safeUser,
     };
   }
 
@@ -526,7 +537,7 @@ export class AuthService {
           role,
         },
         {
-          secret: 'secretKey', // TODO: Use env variable
+          secret: getJwtAccessSecret(),
           expiresIn: '15m',
         },
       ),
@@ -537,7 +548,7 @@ export class AuthService {
           role,
         },
         {
-          secret: 'refreshSecretKey', // TODO: Use env variable
+          secret: getJwtRefreshSecret(),
           expiresIn: '7d',
         },
       ),

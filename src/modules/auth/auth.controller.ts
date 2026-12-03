@@ -38,7 +38,11 @@ export class AuthController {
     description: 'کد تایید نامعتبر یا منقضی شده است',
   })
   async verifyOtp(@Body() verifyOtpDto: VerifyOtpDto) {
-    return this.authService.verifyOtp(verifyOtpDto.mobile, verifyOtpDto.code);
+    return this.authService.verifyOtp(
+      verifyOtpDto.mobile,
+      verifyOtpDto.code,
+      verifyOtpDto.source,
+    );
   }
 
   @Post('refresh')

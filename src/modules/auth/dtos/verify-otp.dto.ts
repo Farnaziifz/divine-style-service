@@ -1,4 +1,4 @@
-import { IsNotEmpty, IsString, Length, Matches } from 'class-validator';
+import { IsIn, IsNotEmpty, IsOptional, IsString, Length, Matches } from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
 
 export class VerifyOtpDto {
@@ -21,4 +21,15 @@ export class VerifyOtpDto {
   @IsNotEmpty()
   @Length(5, 5, { message: 'کد تایید باید ۵ رقم باشد' })
   code: string;
+
+  @ApiProperty({
+    example: 'APP',
+    required: false,
+    enum: ['WEB', 'APP'],
+    description:
+      'کانال ثبت‌نام؛ فقط برای آمار. وب و اپ هر دو یک حساب واحد دیواین می‌سازند.',
+  })
+  @IsOptional()
+  @IsIn(['WEB', 'APP'])
+  source?: 'WEB' | 'APP';
 }

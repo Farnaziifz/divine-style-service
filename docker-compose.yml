@@ -33,10 +33,24 @@ services:
       timeout: 3s
       retries: 20
 
+  # حذف پس‌زمینهٔ عکس لباس‌های کمد دیجیتال (فقط از داخل شبکهٔ compose در دسترس است، پورت منتشر نمی‌شود).
+  # مدل ONNX در اولین درخواست از GitHub دانلود می‌شود؛ اگر سرور به GitHub دسترسی ندارد،
+  # فایل مدل (isnet-general-use.onnx) را دستی داخل volume `rembg_models` بگذارید.
+  rembg:
+    image: ${REMBG_IMAGE:-docker.arvancloud.ir/danielgatis/rembg:latest}
+    command: ["s", "--host", "0.0.0.0", "--port", "7000"]
+    environment:
+      U2NET_HOME: /models
+    volumes:
+      - rembg_models:/models
+    restart: unless-stopped
+
   divine-back:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        NODE_IMAGE: ${NODE_IMAGE:-docker.arvancloud.ir/node:20-bullseye-slim}
     env_file:
       - .env
     environment:
@@ -51,6 +65,9 @@ services:
       MINIO_BUCKET_NAME: divine-shop
       PRISMA_SYNC: dbpush
       OTP_TRACE: "true"
+      REMBG_URL: http://rembg:7000
+      REMBG_MODEL: isnet-general-use
+      CLOSET_IMAGE_CONCURRENCY: "2"
     dns:
       - 1.1.1.1
       - 8.8.8.8
@@ -61,9 +78,12 @@ services:
         condition: service_healthy
       minio:
         condition: service_healthy
+      rembg:
+        condition: service_started
     ports:
       - "3005:3005"
 
 volumes:
   postgres_data:
   minio_data:
+  rembg_models:

@@ -21,6 +21,8 @@ import { CreateProductDto } from '../dtos/create-product.dto';
 import { UpdateProductDto } from '../dtos/update-product.dto';
 import { UpdateVariantStockDto } from '../dtos/update-variant-stock.dto';
 import { ProductFilterDto } from '../dtos/product-filter.dto';
+import { AdminProductListDto } from '../dtos/admin-product-list.dto';
+import { AdminProductListService } from '../../application/services/admin-product-list.service';
 import { CreateProductCommand } from '../../application/commands/create-product.command';
 import { UpdateProductCommand } from '../../application/commands/update-product.command';
 import { DeleteProductCommand } from '../../application/commands/delete-product.command';
@@ -29,6 +31,7 @@ import { GetProductQuery } from '../../application/queries/get-product.query';
 import { MinioService } from '../../../shared/minio/minio.service';
 import { PrismaService } from '../../../shared/prisma/prisma.service';
 import { PricingService } from '../../application/services/pricing.service';
+import { getJwtAccessSecret } from '../../../auth/jwt-secrets';
 
 @ApiTags('Products')
 @Controller('products')
@@ -40,6 +43,7 @@ export class ProductController {
     private readonly jwtService: JwtService,
     private readonly prisma: PrismaService,
     private readonly pricingService: PricingService,
+    private readonly adminProductList: AdminProductListService,
   ) {}
 
   private assertCanWrite(req: any) {
@@ -61,7 +65,7 @@ export class ProductController {
     const token = authHeader.slice(7);
     try {
       const payload = await this.jwtService.verifyAsync(token, {
-        secret: 'secretKey', // TODO: Use env variable
+        secret: getJwtAccessSecret(),
       });
       const user = await this.prisma.user.findUnique({
         where: { id: payload.sub },
@@ -88,6 +92,19 @@ export class ProductController {
   async findAll(@Query() filter: ProductFilterDto, @Req() req: Request) {
     const includeInactive = await this.isStaffRequest(req);
     return this.queryBus.execute(new GetProductsQuery(filter, includeInactive));
+  }
+
+  // جدا از GET /products تا با توکن منقضی ۴۰۱ بدهد (و پنل رفرش کند)،
+  // نه اینکه بی‌صدا لیست عمومی (بدون ناموجودها) برگرداند
+  @Get('admin-list')
+  @UseGuards(AuthGuard('jwt'))
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'لیست محصولات پنل ادمین با فیلتر و مرتب‌سازی' })
+  findAllForAdmin(@Req() req: any, @Query() filter: AdminProductListDto) {
+    if (req.user?.role !== 'ADMIN' && req.user?.role !== 'OPERATOR') {
+      throw new ForbiddenException();
+    }
+    return this.adminProductList.list(filter);
   }
 
   @Get('out-of-stock')

@@ -1,4 +1,7 @@
-FROM node:20-bullseye-slim AS builder
+# Docker Hub is blocked (403) on the server, so the base image comes from a mirror.
+# Override if the mirror is down:  NODE_IMAGE=... docker compose up --build -d
+ARG NODE_IMAGE=docker.arvancloud.ir/node:20-bullseye-slim
+FROM ${NODE_IMAGE} AS builder
 WORKDIR /app
 
 ENV PRISMA_ENGINES_CHECKSUM_IGNORE_MISSING=1
@@ -81,7 +84,7 @@ COPY src ./src
 
 RUN npm run build
 
-FROM node:20-bullseye-slim
+FROM ${NODE_IMAGE}
 WORKDIR /app
 ENV NODE_ENV=production
 
