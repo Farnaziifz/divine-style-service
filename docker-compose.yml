@@ -36,7 +36,10 @@ services:
   # حذف پس‌زمینهٔ عکس لباس‌های کمد دیجیتال (فقط از داخل شبکهٔ compose در دسترس است، پورت منتشر نمی‌شود).
   # مدل ONNX در اولین درخواست از GitHub دانلود می‌شود؛ اگر سرور به GitHub دسترسی ندارد،
   # فایل مدل (isnet-general-use.onnx) را دستی داخل volume `rembg_models` بگذارید.
+  # اختیاری: فقط وقتی COMPOSE_PROFILES=rembg در .env باشد بالا می‌آید،
+  # تا در دسترس نبودن image آن جلوی بالا آمدن بک‌اند را نگیرد.
   rembg:
+    profiles: ["rembg"]
     image: ${REMBG_IMAGE:-docker.arvancloud.ir/danielgatis/rembg:latest}
     command: ["s", "--host", "0.0.0.0", "--port", "7000"]
     environment:
@@ -66,6 +69,8 @@ services:
       PRISMA_SYNC: dbpush
       OTP_TRACE: "true"
       REMBG_URL: http://rembg:7000
+      # تا وقتی سرویس rembg بالا نیست true بماند (عکس‌ها بدون حذف پس‌زمینه ذخیره می‌شوند)
+      REMBG_DISABLED: ${REMBG_DISABLED:-true}
       REMBG_MODEL: isnet-general-use
       CLOSET_IMAGE_CONCURRENCY: "2"
     dns:
@@ -78,8 +83,6 @@ services:
         condition: service_healthy
       minio:
         condition: service_healthy
-      rembg:
-        condition: service_started
     ports:
       - "3005:3005"
 
