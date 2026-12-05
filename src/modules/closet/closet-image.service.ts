@@ -1,9 +1,30 @@
 import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+type SharpFn = typeof import('sharp').default;
+
 // sharp 0.35 ships ESM-first typings, but the project compiles to CommonJS without esModuleInterop:
 // a default import would be `undefined` at runtime, so require() it and borrow the default-export type.
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const sharp = require('sharp') as typeof import('sharp').default;
+//
+// بارگذاری تنبل: باینری sharp روی CPUهای قدیمی/مجازی (بدون x86-64-v2) لود نمی‌شود و اگر
+// موقع import بیفتد، کل بک‌اند (سایت، سفارش، پرداخت) بالا نمی‌آید. اینجا فقط ویژگی کمد دیجیتال
+// با خطای واضح از کار می‌افتد.
+let sharpModule: SharpFn | undefined;
+const sharp = ((...args: Parameters<SharpFn>) => {
+  if (!sharpModule) {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      sharpModule = require('sharp') as SharpFn;
+    } catch (err) {
+      new Logger('ClosetImageService').error(
+        `sharp load failed: ${(err as Error).message.split('\n')[0]}`,
+      );
+      throw new ServiceUnavailableException(
+        'پردازش تصویر روی این سرور در دسترس نیست',
+      );
+    }
+  }
+  return sharpModule(...args);
+}) as SharpFn;
 
 const FULL_SIZE = 1000;
 const CANVAS_SIZE = 1100;
@@ -47,7 +68,9 @@ export class ClosetImageService {
         })
         .webp({ quality: 85 })
         .toBuffer();
-    } catch {
+    } catch (err) {
+      // خرابی خود sharp (نه فایل بد کاربر) نباید «عکس نامعتبر» گزارش شود
+      if (err instanceof ServiceUnavailableException) throw err;
       return Promise.reject(new InvalidImageError());
     }
   }
