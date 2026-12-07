@@ -100,7 +100,14 @@ export class SnappPayController {
     this.logger.warn(
       `Snapp Pay eligibility failed for ${amountToman}: ${(lastError as Error)?.message}`,
     );
-    return { enabled: true, eligible: false, error: true };
+    // `reason` is Snapp's own error text (no secrets) — handy to diagnose why
+    // the option is hidden without server log access.
+    return {
+      enabled: true,
+      eligible: false,
+      error: true,
+      reason: String((lastError as Error)?.message ?? 'unknown').slice(0, 300),
+    };
   }
 
   // ------------------------------------------------------------------ admin
