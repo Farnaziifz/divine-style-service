@@ -137,12 +137,35 @@ export class SnappPayService {
 
   // ------------------------------------------------------------------ http
 
+  private tokenCache: { token: string; expiresAt: number } | null = null;
+  private tokenInflight: Promise<string> | null = null;
+
   /**
-   * Snapp Pay access tokens live ~1h and the docs say to fetch a fresh one
-   * when needed rather than hold a stale one — checkout volume is low enough
-   * that we simply request one per call and never cache it.
+   * Snapp Pay access tokens live ~1h. Requesting a fresh token on every call
+   * (each checkout keystroke re-asks eligibility) got the token endpoint to
+   * reject us intermittently, so keep the token until shortly before it
+   * expires, share one in-flight request between concurrent callers, and
+   * drop it when Snapp answers 401 (see `call`).
    */
-  private async fetchAccessToken(): Promise<string> {
+  private async getAccessToken(forceNew = false): Promise<string> {
+    if (!forceNew && this.tokenCache && this.tokenCache.expiresAt > Date.now()) {
+      return this.tokenCache.token;
+    }
+    if (this.tokenInflight) return this.tokenInflight;
+    this.tokenInflight = this.requestNewAccessToken()
+      .then(({ token, expiresInSec }) => {
+        // Refresh 2 min early; never trust more than 50 min.
+        const ttlMs = Math.min(Math.max(expiresInSec - 120, 0), 3000) * 1000;
+        this.tokenCache = { token, expiresAt: Date.now() + ttlMs };
+        return token;
+      })
+      .finally(() => {
+        this.tokenInflight = null;
+      });
+    return this.tokenInflight;
+  }
+
+  private async requestNewAccessToken(): Promise<{ token: string; expiresInSec: number }> {
     const clientId = process.env.SNAPPPAY_CLIENT_ID?.trim();
     const clientSecret = process.env.SNAPPPAY_CLIENT_SECRET?.trim();
     const username = process.env.SNAPPPAY_USERNAME?.trim();
@@ -173,7 +196,8 @@ export class SnappPayService {
         this.describeAuthFailure(res.status, json) ?? 'احراز هویت اسنپ‌پی ناموفق بود',
       );
     }
-    return String(token);
+    const expiresIn = Number(json?.expires_in);
+    return { token: String(token), expiresInSec: Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : 1800 };
   }
 
   private describeAuthFailure(status: number, json: any): string | null {
@@ -205,20 +229,26 @@ export class SnappPayService {
       requireSuccess?: boolean;
     } = {},
   ): Promise<T> {
-    const token = await this.fetchAccessToken();
     const qs = opts.query ? `?${new URLSearchParams(opts.query).toString()}` : '';
-    const res = await this.timedFetch(
-      `${this.baseUrl()}${path}${qs}`,
-      {
-        method,
-        headers: {
-          Authorization: `Bearer ${token}`,
-          ...(opts.body ? { 'Content-Type': 'application/json' } : {}),
+    const send = async (token: string) =>
+      this.timedFetch(
+        `${this.baseUrl()}${path}${qs}`,
+        {
+          method,
+          headers: {
+            Authorization: `Bearer ${token}`,
+            ...(opts.body ? { 'Content-Type': 'application/json' } : {}),
+          },
+          body: opts.body ? JSON.stringify(opts.body) : undefined,
         },
-        body: opts.body ? JSON.stringify(opts.body) : undefined,
-      },
-      opts.timeoutMs,
-    );
+        opts.timeoutMs,
+      );
+    let res = await send(await this.getAccessToken());
+    if (res.status === 401) {
+      // Cached token was revoked/expired early — get a new one and retry once.
+      this.tokenCache = null;
+      res = await send(await this.getAccessToken(true));
+    }
     const json: any = await res.json().catch(() => null);
     if (
       !res.ok ||
@@ -240,7 +270,7 @@ export class SnappPayService {
   /** Proves credentials + IP whitelist work — used by the admin "test connection" button. */
   async testConnection() {
     if (this.isMockMode()) return { ok: true, mock: true };
-    await this.fetchAccessToken();
+    await this.getAccessToken(true);
     return { ok: true, mock: false };
   }
 
