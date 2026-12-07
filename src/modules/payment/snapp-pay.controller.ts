@@ -64,10 +64,49 @@ export class SnappPayController {
 
   // ---------------------------------------------------------------- shopper
 
+  /** Short per-amount memo so keystroke-driven recalculations don't hammer Snapp (it answers 429). */
+  private readonly eligibilityCache = new Map<number, { at: number; ttlMs: number; value: any }>();
+  private readonly eligibilityInflight = new Map<number, Promise<any>>();
+
+  private async lookupEligibility(amountToman: number) {
+    const hit = this.eligibilityCache.get(amountToman);
+    if (hit && Date.now() - hit.at < hit.ttlMs) return hit.value;
+    const pending = this.eligibilityInflight.get(amountToman);
+    if (pending) return pending;
+
+    const run = (async () => {
+      let value: any;
+      let ttlMs = 60_000;
+      try {
+        const res = await this.snappPay.checkEligibility({ amountRial: amountToman * 10 });
+        value = {
+          enabled: true,
+          eligible: Boolean(res?.eligible),
+          title: res?.title_message ?? null,
+          description: res?.description ?? null,
+        };
+      } catch (e) {
+        // A Snapp outage must never break checkout — just hide the option.
+        // No immediate retry: on 429 that only makes the throttling worse.
+        const message = String((e as Error)?.message ?? 'unknown');
+        this.logger.warn(`Snapp Pay eligibility failed for ${amountToman}: ${message}`);
+        // `reason` is Snapp's own error text (no secrets) — diagnoses a hidden option.
+        value = { enabled: true, eligible: false, error: true, reason: message.slice(0, 300) };
+        ttlMs = 3_000;
+      }
+      if (this.eligibilityCache.size > 500) this.eligibilityCache.clear();
+      this.eligibilityCache.set(amountToman, { at: Date.now(), ttlMs, value });
+      return value;
+    })().finally(() => this.eligibilityInflight.delete(amountToman));
+
+    this.eligibilityInflight.set(amountToman, run);
+    return run;
+  }
+
   /**
-   * Shown at checkout. Per the Snapp Pay rules the answer — including the
-   * title/description text — must be shown exactly as returned, and asked
-   * again whenever the amount changes; nothing is cached or hard-coded here.
+   * Shown at checkout. The title/description text must be shown exactly as
+   * Snapp returned it and asked again when the amount changes. Answers are
+   * memoised per amount for 60s (errors for 3s) only to stay under Snapp's rate limit.
    */
   @Get('eligible')
   @ApiOperation({ summary: 'Is Snapp Pay available for this amount (Toman)?' })
@@ -77,37 +116,7 @@ export class SnappPayController {
     if (!settings.enabled || !Number.isFinite(amountToman) || amountToman <= 0) {
       return { enabled: settings.enabled, eligible: false };
     }
-    // Snapp occasionally fails a single call (token/network blip). Retry once
-    // with a fresh token before giving up, and tell the client when we gave up
-    // because of an error (not because the amount is ineligible) so it can ask again.
-    let lastError: unknown;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const res = await this.snappPay.checkEligibility({
-          amountRial: amountToman * 10,
-        });
-        return {
-          enabled: true,
-          eligible: Boolean(res?.eligible),
-          title: res?.title_message ?? null,
-          description: res?.description ?? null,
-        };
-      } catch (e) {
-        lastError = e;
-      }
-    }
-    // A Snapp outage must never break checkout — just hide the option.
-    this.logger.warn(
-      `Snapp Pay eligibility failed for ${amountToman}: ${(lastError as Error)?.message}`,
-    );
-    // `reason` is Snapp's own error text (no secrets) — handy to diagnose why
-    // the option is hidden without server log access.
-    return {
-      enabled: true,
-      eligible: false,
-      error: true,
-      reason: String((lastError as Error)?.message ?? 'unknown').slice(0, 300),
-    };
+    return this.lookupEligibility(amountToman);
   }
 
   // ------------------------------------------------------------------ admin
