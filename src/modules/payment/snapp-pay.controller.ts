@@ -4,6 +4,7 @@ import {
   Controller,
   ForbiddenException,
   Get,
+  Logger,
   Param,
   Patch,
   Post,
@@ -28,6 +29,8 @@ import { orderSettleLockKey } from '../order/reservation.constants';
 @UseGuards(AuthGuard('jwt'))
 @Controller('payments/snapppay')
 export class SnappPayController {
+  private readonly logger = new Logger(SnappPayController.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly snappPay: SnappPayService,
@@ -74,20 +77,30 @@ export class SnappPayController {
     if (!settings.enabled || !Number.isFinite(amountToman) || amountToman <= 0) {
       return { enabled: settings.enabled, eligible: false };
     }
-    try {
-      const res = await this.snappPay.checkEligibility({
-        amountRial: amountToman * 10,
-      });
-      return {
-        enabled: true,
-        eligible: Boolean(res?.eligible),
-        title: res?.title_message ?? null,
-        description: res?.description ?? null,
-      };
-    } catch {
-      // A Snapp outage must never break checkout — just hide the option.
-      return { enabled: true, eligible: false };
+    // Snapp occasionally fails a single call (token/network blip). Retry once
+    // with a fresh token before giving up, and tell the client when we gave up
+    // because of an error (not because the amount is ineligible) so it can ask again.
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await this.snappPay.checkEligibility({
+          amountRial: amountToman * 10,
+        });
+        return {
+          enabled: true,
+          eligible: Boolean(res?.eligible),
+          title: res?.title_message ?? null,
+          description: res?.description ?? null,
+        };
+      } catch (e) {
+        lastError = e;
+      }
     }
+    // A Snapp outage must never break checkout — just hide the option.
+    this.logger.warn(
+      `Snapp Pay eligibility failed for ${amountToman}: ${(lastError as Error)?.message}`,
+    );
+    return { enabled: true, eligible: false, error: true };
   }
 
   // ------------------------------------------------------------------ admin

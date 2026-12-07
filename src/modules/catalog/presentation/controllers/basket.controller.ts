@@ -367,26 +367,47 @@ export class BasketController {
         throw new BadRequestException('موجودی کافی نیست');
       }
 
-      await tx.tempBasketItem.upsert({
+      // A soft-deleted row keeps its old quantity (stock for it was already
+      // released on removal), so re-adding must restart from `quantity`
+      // instead of incrementing the stale value.
+      const existing = await tx.tempBasketItem.findUnique({
         where: {
           basketId_productVariantId: {
             basketId: basket.id,
             productVariantId: variant.id,
           },
         },
-        update: {
-          isDeleted: false,
-          deletedAt: null,
-          quantity: { increment: quantity },
-          reservedUntil: reservationDeadline(),
-        },
-        create: {
-          basketId: basket.id,
-          productVariantId: variant.id,
-          quantity,
-          reservedUntil: reservationDeadline(),
-        },
+        select: { id: true, isDeleted: true },
       });
+
+      if (!existing) {
+        await tx.tempBasketItem.create({
+          data: {
+            basketId: basket.id,
+            productVariantId: variant.id,
+            quantity,
+            reservedUntil: reservationDeadline(),
+          },
+        });
+      } else if (existing.isDeleted) {
+        await tx.tempBasketItem.update({
+          where: { id: existing.id },
+          data: {
+            isDeleted: false,
+            deletedAt: null,
+            quantity,
+            reservedUntil: reservationDeadline(),
+          },
+        });
+      } else {
+        await tx.tempBasketItem.update({
+          where: { id: existing.id },
+          data: {
+            quantity: { increment: quantity },
+            reservedUntil: reservationDeadline(),
+          },
+        });
+      }
     });
 
     return this.getBasketResponse(userId);
