@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { RESERVATION_TTL_MS } from './reservation.constants';
 import { Prisma } from '@prisma/client';
 
 /**
@@ -13,12 +14,32 @@ export class OrderReservationService {
   async releaseOrder(
     tx: Prisma.TransactionClient,
     orderId: string,
+    restoreBasket = false,
   ): Promise<boolean> {
     const order = await tx.order.findFirst({
       where: { id: orderId, isDeleted: false },
-      select: { id: true, discountCode: true },
+      select: { id: true, userId: true, discountCode: true },
     });
     if (!order) return false;
+
+    if (
+      !restoreBasket &&
+      (await tx.paymentTransaction.findFirst({
+        where: {
+          orderId,
+          status: 'INITIATED',
+          isDeleted: false,
+          OR: [
+            { retryAt: { not: null } },
+            {
+              gatewayStatus: { in: ['VERIFY', 'CALLBACK_RECEIVED', 'SETTLE'] },
+            },
+          ],
+        },
+        select: { id: true },
+      }))
+    )
+      return false;
 
     // Guard: only proceed if the order was still PENDING — if something else
     // (e.g. a payment callback landing at the same moment) already settled
@@ -31,8 +52,28 @@ export class OrderReservationService {
 
     await tx.paymentTransaction.updateMany({
       where: { orderId, status: 'INITIATED' },
-      data: { status: 'FAILED', verifiedAt: new Date() },
+      data: { status: 'FAILED', retryAt: null, verifiedAt: new Date() },
     });
+
+    // Only the winner of the PENDING -> FAILED transition can issue a refund.
+    const debit = await tx.creditLedgerEntry.findFirst({
+      where: { checkoutOrderId: orderId, reason: 'USED' },
+    });
+    if (debit) {
+      const amount = debit.amount.negated();
+      await tx.wallet.update({
+        where: { id: debit.walletId },
+        data: { balance: { increment: amount } },
+      });
+      await tx.creditLedgerEntry.create({
+        data: {
+          checkoutOrderId: orderId,
+          walletId: debit.walletId,
+          amount,
+          reason: 'ADJUSTMENT',
+        },
+      });
+    }
 
     if (order.discountCode) {
       await tx.discountCode.updateMany({
@@ -55,6 +96,41 @@ export class OrderReservationService {
         item.productVariantId,
         (quantityByVariant.get(item.productVariantId) ?? 0) + item.quantity,
       );
+    }
+    // Transfer the existing reservation. Never make those units available twice.
+    if (restoreBasket) {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`checkout:${order.userId}`}))`;
+      const basket = await tx.tempBasket.findFirst({
+        where: { userId: order.userId },
+        orderBy: [{ isDeleted: 'asc' }, { createdAt: 'desc' }],
+      });
+      if (basket) {
+        await tx.tempBasket.update({
+          where: { id: basket.id },
+          data: { isDeleted: false, deletedAt: null },
+        });
+        const reservedUntil = new Date(Date.now() + RESERVATION_TTL_MS);
+        for (const [productVariantId, quantity] of quantityByVariant) {
+          const key = { basketId: basket.id, productVariantId };
+          const restored = await tx.tempBasketItem.updateMany({
+            where: { ...key, isDeleted: true },
+            data: {
+              isDeleted: false,
+              deletedAt: null,
+              quantity,
+              reservedUntil,
+            },
+          });
+          if (!restored.count) {
+            await tx.tempBasketItem.upsert({
+              where: { basketId_productVariantId: key },
+              create: { ...key, quantity, reservedUntil },
+              update: { quantity: { increment: quantity }, reservedUntil },
+            });
+          }
+        }
+        return true;
+      }
     }
     for (const [productVariantId, quantity] of quantityByVariant.entries()) {
       await tx.productVariant.updateMany({
@@ -91,6 +167,28 @@ export class OrderReservationService {
     });
     if (!order || order.paymentStatus === 'PAID') {
       return { resurrected: false, stockShortages: [] };
+    }
+
+    const refund = await tx.creditLedgerEntry.findFirst({
+      where: { checkoutOrderId: orderId, reason: 'ADJUSTMENT' },
+    });
+    if (refund) {
+      const charged = await tx.wallet.updateMany({
+        where: { id: refund.walletId, balance: { gte: refund.amount } },
+        data: { balance: { decrement: refund.amount } },
+      });
+      if (!charged.count)
+        throw new Error(
+          'Late payment requires wallet reconciliation for order ' + orderId,
+        );
+      await tx.creditLedgerEntry.create({
+        data: {
+          checkoutOrderId: orderId,
+          walletId: refund.walletId,
+          amount: refund.amount.negated(),
+          reason: 'USED',
+        },
+      });
     }
 
     const items = await tx.orderItem.findMany({

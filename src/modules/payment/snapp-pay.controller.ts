@@ -360,7 +360,21 @@ export class SnappPayController {
     if (reduction <= 0) {
       throw new BadRequestException('مبلغ جدید باید کمتر از مبلغ فعلی باشد');
     }
-    const newPayable = Number(order.payableAmount) - reduction;
+    // The discount code was spread over the whole basket, so removing items
+    // must take back the same share of the discount (percentage or fixed
+    // amount alike). Refunding the full list price would give the customer
+    // the discount twice and leave the shop out of pocket.
+    const oldDiscount = Number(order.discountAmount ?? 0);
+    const discountShare =
+      oldDiscount > 0 && oldSubtotal > 0
+        ? Math.min(oldDiscount, Math.round((oldDiscount * reduction) / oldSubtotal))
+        : 0;
+    const newDiscount = oldDiscount - discountShare;
+    const refundAmount = reduction - discountShare;
+    if (refundAmount <= 0) {
+      throw new BadRequestException('مبلغ جدید باید کمتر از مبلغ فعلی باشد');
+    }
+    const newPayable = Number(order.payableAmount) - refundAmount;
     if (newPayable <= 0) {
       throw new BadRequestException(
         'مبلغ جدید صفر یا منفی می‌شود؛ برای این حالت از «لغو» استفاده کنید',
@@ -372,6 +386,7 @@ export class SnappPayController {
       {
         ...order,
         totalAmount: newSubtotal,
+        discountAmount: newDiscount,
         payableAmount: newPayable,
         items: nextItems.map((i) => ({
           ...i,
@@ -412,7 +427,11 @@ export class SnappPayController {
       }
       await db.order.update({
         where: { id: tx.orderId },
-        data: { totalAmount: newSubtotal, payableAmount: newPayable },
+        data: {
+          totalAmount: newSubtotal,
+          discountAmount: newDiscount,
+          payableAmount: newPayable,
+        },
       });
       await db.paymentTransaction.update({
         where: { id: tx.id },
@@ -423,6 +442,8 @@ export class SnappPayController {
     return {
       payableAmount: newPayable,
       reduction,
+      discountReduction: discountShare,
+      refundAmount,
       returnedToStock: dto.returnToStock !== false,
     };
   }

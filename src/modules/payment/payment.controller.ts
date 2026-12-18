@@ -15,14 +15,14 @@ import {
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Response } from 'express';
 import { AuthGuard } from '@nestjs/passport';
-import { Prisma } from '@prisma/client';
+import { Cron } from '@nestjs/schedule';
 import { toJalaali } from 'jalaali-js';
 import { PrismaService } from '../shared/prisma/prisma.service';
 import { PaginationDto } from '../shared/dtos/pagination.dto';
 import { PaymentService } from './payment.service';
 import { SnappPayService } from './snapp-pay.service';
 import { OrderReservationService } from '../order/order-reservation.service';
-import { RESERVATION_TTL_MS, orderSettleLockKey } from '../order/reservation.constants';
+import { orderSettleLockKey } from '../order/reservation.constants';
 import { SmsTextService } from '../shared/sms/sms-text.service';
 import { CashbackGrantService } from '../loyalty/cashback-incentive/cashback-grant.service';
 import { CouponTriggerService } from '../loyalty/coupon-incentive/coupon-trigger.service';
@@ -82,12 +82,13 @@ export class PaymentController {
         where: { isActive: true, isDeleted: false },
         select: { phoneNumber: true },
       });
-      const adminParams = this.smsText.buildAdminOrderNotificationTemplateParams({
-        phone: customerMobile ?? '-',
-        orderNumber: orderCode,
-        price: payableAmount.toLocaleString('fa-IR'),
-        code: discountCode ?? '-',
-      });
+      const adminParams =
+        this.smsText.buildAdminOrderNotificationTemplateParams({
+          phone: customerMobile ?? '-',
+          orderNumber: orderCode,
+          price: payableAmount.toLocaleString('fa-IR'),
+          code: discountCode ?? '-',
+        });
       await Promise.all(
         recipients.map((r) =>
           this.smsText.sendTemplateMessage(
@@ -184,30 +185,6 @@ export class PaymentController {
     }
   }
 
-  /**
-   * After releaseOrder() frees the stock, put the order's items back into
-   * the user's basket (soft-un-delete + upsert) with a fresh reservation
-   * window, since the stock is available to them again for a bit.
-   */
-  private async restoreOrderToBasket(
-    tx: Prisma.TransactionClient,
-    orderId: string,
-    userId: string,
-  ) {
-    const orderItems = await tx.orderItem.findMany({
-      where: { orderId, isDeleted: false },
-      select: { productVariantId: true, quantity: true },
-    });
-    const quantityByVariant = new Map<string, number>();
-    for (const item of orderItems) {
-      quantityByVariant.set(
-        item.productVariantId,
-        (quantityByVariant.get(item.productVariantId) ?? 0) + item.quantity,
-      );
-    }
-    await this.restoreBasketItems(tx, userId, quantityByVariant);
-  }
-
   private parseActiveProviders(
     raw: string | null | undefined,
   ): Array<(typeof this.providerOptions)[number]> {
@@ -281,39 +258,6 @@ export class PaymentController {
       defaultProvider,
       snappPay: { enabled: snappSettings.enabled },
     };
-  }
-
-  private async restoreBasketItems(
-    tx: Prisma.TransactionClient,
-    userId: string,
-    quantityByVariant: Map<string, number>,
-  ) {
-    const basket = await tx.tempBasket.findFirst({
-      where: { userId },
-      orderBy: { createdAt: 'desc' },
-    });
-    if (!basket) return;
-
-    await tx.tempBasket.updateMany({
-      where: { id: basket.id },
-      data: { isDeleted: false, deletedAt: null },
-    });
-
-    const reservedUntil = new Date(Date.now() + RESERVATION_TTL_MS);
-    for (const [productVariantId, quantity] of quantityByVariant.entries()) {
-      await tx.tempBasketItem.upsert({
-        where: {
-          basketId_productVariantId: { basketId: basket.id, productVariantId },
-        },
-        update: { isDeleted: false, deletedAt: null, quantity, reservedUntil },
-        create: {
-          basketId: basket.id,
-          productVariantId,
-          quantity,
-          reservedUntil,
-        },
-      });
-    }
   }
 
   private hasPermission(user: any, permission: string) {
@@ -425,181 +369,7 @@ export class PaymentController {
     @Query('lang') lang: string,
     @Res() res: Response,
   ) {
-    const frontendUrl = process.env.FRONTEND_URL ?? 'http://localhost:3000';
-    const language = lang || 'fa';
-
-    const callbackResult = await this.prisma.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`zarinpal-callback:${authority}`}))`;
-
-      const lookup = await tx.paymentTransaction.findFirst({
-        where: { authority, isDeleted: false },
-        select: { orderId: true },
-      });
-
-      if (!lookup) {
-        return {
-          redirect: `${frontendUrl}/${language}/payment/failed`,
-          paid: null,
-        };
-      }
-
-      // همون قفلی که sweeper پیش از آزادسازی این سفارش می‌گیرد — تضمین می‌کند
-      // آزادسازی (تایم‌اوت رزرو) و تأیید این کال‌بک هرگز هم‌زمان روی یک سفارش
-      // interleave نشوند، حتی زیر بار همزمان بالا. باید قبل از خوندن وضعیت
-      // فعلی سفارش گرفته بشه، وگرنه snapshot زیر دستمون تغییر می‌کنه.
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${orderSettleLockKey(lookup.orderId)}))`;
-
-      const current = await tx.paymentTransaction.findFirst({
-        where: { authority, isDeleted: false },
-        include: { order: { include: { user: { select: { mobile: true } } } } },
-      });
-
-      if (!current) {
-        return {
-          redirect: `${frontendUrl}/${language}/payment/failed`,
-          paid: null,
-        };
-      }
-
-      const orderId = current.orderId;
-      const orderCode = current.order?.orderCode || orderId;
-
-      if (
-        current.status === 'PAID' ||
-        current.order?.paymentStatus === 'PAID'
-      ) {
-        return {
-          redirect: `${frontendUrl}/${language}/payment/result/${encodeURIComponent(orderCode)}`,
-          paid: null,
-        };
-      }
-
-      if (status !== 'OK') {
-        const released = await this.orderReservation.releaseOrder(tx, orderId);
-        if (released) {
-          await this.restoreOrderToBasket(tx, orderId, current.order!.userId);
-        }
-        return {
-          redirect: `${frontendUrl}/${language}/payment/result/${encodeURIComponent(orderCode)}`,
-          paid: null,
-        };
-      }
-
-      const amountToman = Math.round(Number(current.amount));
-      let verified: { refId: string };
-      try {
-        verified = await this.paymentService.verifyZarinpalPayment({
-          authority,
-          amountToman,
-        });
-      } catch (e) {
-        const released = await this.orderReservation.releaseOrder(tx, orderId);
-        if (released) {
-          await this.restoreOrderToBasket(tx, orderId, current.order!.userId);
-        }
-
-        return {
-          redirect: `${frontendUrl}/${language}/payment/result/${encodeURIComponent(orderCode)}`,
-          paid: null,
-        };
-      }
-
-      // درگاه همین الان پرداخت موفق رو تأیید کرد. اگه sweeper به‌خاطر تأخیر
-      // (اینترنت کند/بار همزمان) این سفارش رو زودتر آزاد کرده باشه، این
-      // آپدیت‌های guard-شده هیچ ردیفی رو match نمی‌کنن — نباید سکوت کنیم و
-      // «پرداخت موفق» رو بدون تغییر واقعی دیتابیس اعلام کنیم (این همون باگیه
-      // که پیامک اشتباه می‌فرستاد). باید صریحاً چک و در صورت نیاز احیا کنیم.
-      const txUpdate = await tx.paymentTransaction.updateMany({
-        where: { id: current.id, status: 'INITIATED' },
-        data: {
-          status: 'PAID',
-          refId: verified.refId || null,
-          verifiedAt: new Date(),
-        },
-      });
-      const orderUpdate = await tx.order.updateMany({
-        where: { id: orderId, paymentStatus: 'PENDING' },
-        data: {
-          paymentStatus: 'PAID',
-          orderStatus: 'PAID',
-          paidAt: new Date(),
-        },
-      });
-
-      let settled = txUpdate.count > 0 && orderUpdate.count > 0;
-
-      if (!settled) {
-        const resurrection = await this.orderReservation.confirmPaidAfterRelease(
-          tx,
-          orderId,
-        );
-        if (resurrection.resurrected) {
-          await tx.paymentTransaction.updateMany({
-            where: { id: current.id },
-            data: {
-              status: 'PAID',
-              refId: verified.refId || null,
-              verifiedAt: new Date(),
-            },
-          });
-          await tx.order.updateMany({
-            where: { id: orderId },
-            data: {
-              paymentStatus: 'PAID',
-              orderStatus: 'PAID',
-              paidAt: new Date(),
-            },
-          });
-          settled = true;
-          if (resurrection.stockShortages.length > 0) {
-            this.logger.error(
-              `Order ${orderCode} paid after being released early (variants short on stock: ${resurrection.stockShortages.join(', ')}) — needs manual stock review`,
-            );
-          } else {
-            this.logger.warn(
-              `Order ${orderCode} paid after being released early by the reservation sweeper — resurrected successfully`,
-            );
-          }
-        } else {
-          this.logger.error(
-            `Order ${orderCode}: Zarinpal confirmed payment (refId ${verified.refId}) but the order could not be settled or resurrected — needs manual reconciliation`,
-          );
-        }
-      }
-
-      return {
-        redirect: `${frontendUrl}/${language}/payment/result/${encodeURIComponent(orderCode)}`,
-        paid: settled
-          ? {
-              orderId,
-              userId: current.order!.userId,
-              customerMobile: current.order?.user?.mobile,
-              discountCode: current.order?.discountCode ?? null,
-              orderCode,
-              payableAmount: Math.round(Number(current.amount)),
-            }
-          : null,
-      };
-    });
-
-    if (callbackResult.paid) {
-      void this.notifyOrderPaid(
-        callbackResult.paid.orderId,
-        callbackResult.paid.customerMobile,
-        callbackResult.paid.orderCode,
-        callbackResult.paid.payableAmount,
-        callbackResult.paid.discountCode,
-      );
-      void this.grantCashbackForOrder(callbackResult.paid.orderId);
-      void this.evaluateCouponTriggersForOrder(callbackResult.paid.orderId);
-      void this.grantReferralCashbackForOrder(callbackResult.paid.orderId);
-      void this.notifyNextWelcomeTier(
-        callbackResult.paid.userId,
-        callbackResult.paid.customerMobile,
-      );
-    }
-
-    return res.redirect(callbackResult.redirect);
+    return this.bankCallback('ZARINPAL', authority, status === 'OK', lang, res);
   }
 
   @Get('zibal/callback')
@@ -612,200 +382,132 @@ export class PaymentController {
     @Query('lang') lang: string,
     @Res() res: Response,
   ) {
-    const frontendUrl = process.env.FRONTEND_URL ?? 'http://localhost:3000';
-    const language = lang || 'fa';
-
-    const callbackResult = await this.prisma.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`zibal-callback:${trackId}`}))`;
-
-      const lookup = await tx.paymentTransaction.findFirst({
-        where: { authority: trackId, isDeleted: false },
-        select: { orderId: true },
-      });
-
-      if (!lookup) {
-        return {
-          redirect: `${frontendUrl}/${language}/payment/failed`,
-          paid: null,
-        };
-      }
-
-      // همون قفلی که sweeper پیش از آزادسازی این سفارش می‌گیرد — تضمین می‌کند
-      // آزادسازی (تایم‌اوت رزرو) و تأیید این کال‌بک هرگز هم‌زمان روی یک سفارش
-      // interleave نشوند، حتی زیر بار همزمان بالا. باید قبل از خوندن وضعیت
-      // فعلی سفارش گرفته بشه، وگرنه snapshot زیر دستمون تغییر می‌کنه.
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${orderSettleLockKey(lookup.orderId)}))`;
-
-      const current = await tx.paymentTransaction.findFirst({
-        where: { authority: trackId, isDeleted: false },
-        include: { order: { include: { user: { select: { mobile: true } } } } },
-      });
-
-      if (!current) {
-        return {
-          redirect: `${frontendUrl}/${language}/payment/failed`,
-          paid: null,
-        };
-      }
-
-      const currentOrderId = current.orderId;
-      const orderCode = current.order?.orderCode || currentOrderId;
-
-      if (
-        current.status === 'PAID' ||
-        current.order?.paymentStatus === 'PAID'
-      ) {
-        return {
-          redirect: `${frontendUrl}/${language}/payment/result/${encodeURIComponent(orderCode)}`,
-          paid: null,
-        };
-      }
-
-      const callbackSuccess = String(success) === '1' && String(status) === '2';
-      if (!callbackSuccess) {
-        const released = await this.orderReservation.releaseOrder(
-          tx,
-          currentOrderId,
-        );
-        if (released) {
-          await this.restoreOrderToBasket(
-            tx,
-            currentOrderId,
-            current.order!.userId,
-          );
-        }
-
-        return {
-          redirect: `${frontendUrl}/${language}/payment/result/${encodeURIComponent(orderCode)}`,
-          paid: null,
-        };
-      }
-
-      let verified: { refId: string };
-      try {
-        verified = await this.paymentService.verifyZibalPayment({
-          trackId,
-        });
-      } catch {
-        const released = await this.orderReservation.releaseOrder(
-          tx,
-          currentOrderId,
-        );
-        if (released) {
-          await this.restoreOrderToBasket(
-            tx,
-            currentOrderId,
-            current.order!.userId,
-          );
-        }
-
-        return {
-          redirect: `${frontendUrl}/${language}/payment/result/${encodeURIComponent(orderCode)}`,
-          paid: null,
-        };
-      }
-
-      // درگاه همین الان پرداخت موفق رو تأیید کرد. اگه sweeper به‌خاطر تأخیر
-      // (اینترنت کند/بار همزمان) این سفارش رو زودتر آزاد کرده باشه، این
-      // آپدیت‌های guard-شده هیچ ردیفی رو match نمی‌کنن — نباید سکوت کنیم و
-      // «پرداخت موفق» رو بدون تغییر واقعی دیتابیس اعلام کنیم (این همون باگیه
-      // که پیامک اشتباه می‌فرستاد). باید صریحاً چک و در صورت نیاز احیا کنیم.
-      const txUpdate = await tx.paymentTransaction.updateMany({
-        where: { id: current.id, status: 'INITIATED' },
-        data: {
-          status: 'PAID',
-          refId: verified.refId || null,
-          verifiedAt: new Date(),
-        },
-      });
-      const orderUpdate = await tx.order.updateMany({
-        where: { id: currentOrderId, paymentStatus: 'PENDING' },
-        data: {
-          paymentStatus: 'PAID',
-          orderStatus: 'PAID',
-          paidAt: new Date(),
-        },
-      });
-
-      let settled = txUpdate.count > 0 && orderUpdate.count > 0;
-
-      if (!settled) {
-        const resurrection = await this.orderReservation.confirmPaidAfterRelease(
-          tx,
-          currentOrderId,
-        );
-        if (resurrection.resurrected) {
-          await tx.paymentTransaction.updateMany({
-            where: { id: current.id },
-            data: {
-              status: 'PAID',
-              refId: verified.refId || null,
-              verifiedAt: new Date(),
-            },
-          });
-          await tx.order.updateMany({
-            where: { id: currentOrderId },
-            data: {
-              paymentStatus: 'PAID',
-              orderStatus: 'PAID',
-              paidAt: new Date(),
-            },
-          });
-          settled = true;
-          if (resurrection.stockShortages.length > 0) {
-            this.logger.error(
-              `Order ${orderCode} paid after being released early (variants short on stock: ${resurrection.stockShortages.join(', ')}) — needs manual stock review`,
-            );
-          } else {
-            this.logger.warn(
-              `Order ${orderCode} paid after being released early by the reservation sweeper — resurrected successfully`,
-            );
-          }
-        } else {
-          this.logger.error(
-            `Order ${orderCode}: Zibal confirmed payment (refId ${verified.refId}) but the order could not be settled or resurrected — needs manual reconciliation`,
-          );
-        }
-      }
-
-      return {
-        redirect: `${frontendUrl}/${language}/payment/result/${encodeURIComponent(orderCode)}`,
-        paid: settled
-          ? {
-              orderId: currentOrderId,
-              userId: current.order!.userId,
-              customerMobile: current.order?.user?.mobile,
-              discountCode: current.order?.discountCode ?? null,
-              orderCode,
-              payableAmount: Math.round(Number(current.amount)),
-            }
-          : null,
-      };
-    });
-
-    if (callbackResult.paid) {
-      void this.notifyOrderPaid(
-        callbackResult.paid.orderId,
-        callbackResult.paid.customerMobile,
-        callbackResult.paid.orderCode,
-        callbackResult.paid.payableAmount,
-        callbackResult.paid.discountCode,
-      );
-      void this.grantCashbackForOrder(callbackResult.paid.orderId);
-      void this.evaluateCouponTriggersForOrder(callbackResult.paid.orderId);
-      void this.grantReferralCashbackForOrder(callbackResult.paid.orderId);
-      void this.notifyNextWelcomeTier(
-        callbackResult.paid.userId,
-        callbackResult.paid.customerMobile,
-      );
-    }
-
-    return res.redirect(callbackResult.redirect);
+    return this.bankCallback(
+      'ZIBAL',
+      trackId,
+      success === '1' && status === '2',
+      lang,
+      res,
+    );
   }
 
-  // ------------------------------------------------------------------
-  // Snapp Pay (اسنپ‌پی) — POST callback + verify/settle + admin reconcile
-  // ------------------------------------------------------------------
+  private async bankCallback(
+    provider: 'ZIBAL' | 'ZARINPAL',
+    authority: string,
+    success: boolean,
+    lang: string,
+    res: Response,
+  ) {
+    const base =
+      (process.env.FRONTEND_URL ?? 'http://localhost:3000') +
+      '/' +
+      (lang === 'en' ? 'en' : 'fa') +
+      '/payment/';
+    if (typeof authority !== 'string' || !authority.trim())
+      return res.redirect(base + 'failed');
+    const claim = await this.prisma.$transaction(async (tx) => {
+      const lookup = await tx.paymentTransaction.findFirst({
+        where: { provider, authority, isDeleted: false },
+      });
+      if (!lookup) return null;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${orderSettleLockKey(lookup.orderId)}))`;
+      const current = await tx.paymentTransaction.findUniqueOrThrow({
+        where: { id: lookup.id },
+        include: { order: true },
+      });
+      const code = current.order.orderCode || current.orderId;
+      if (
+        current.status === 'PAID' ||
+        current.order.paymentStatus === 'PAID' ||
+        current.retryAt
+      ) {
+        return { code, id: null };
+      }
+      if (!success) {
+        await this.orderReservation.releaseOrder(tx, current.orderId, true);
+        return { code, id: null };
+      }
+      await tx.paymentTransaction.update({
+        where: { id: current.id },
+        data: {
+          gatewayStatus: 'CALLBACK_RECEIVED',
+          retryAt: new Date(Date.now() + 60000),
+        },
+      });
+      return { code, id: current.id };
+    });
+    if (!claim) return res.redirect(base + 'failed');
+    if (claim.id) await this.recoverPayment(claim.id);
+    return res.redirect(base + 'result/' + encodeURIComponent(claim.code));
+  }
+
+  // A persisted lease lets another instance resume after a crash without
+  // keeping a database connection open while waiting for the provider.
+  @Cron('*/15 * * * * *')
+  async retryPayments() {
+    const due = await this.prisma.paymentTransaction.findMany({
+      where: {
+        isDeleted: false,
+        status: { not: 'PAID' },
+        retryAt: { lte: new Date() },
+      },
+      select: { id: true, retryAt: true },
+      orderBy: { retryAt: 'asc' },
+      take: 5,
+    });
+    await Promise.all(
+      due.map(async ({ id, retryAt }) => {
+        const claim = await this.prisma.paymentTransaction.updateMany({
+          where: { id, retryAt, status: { not: 'PAID' } },
+          data: { retryAt: new Date(Date.now() + 120000) },
+        });
+        if (claim.count) await this.recoverPayment(id);
+      }),
+    );
+  }
+
+  private async recoverPayment(id: string) {
+    const current = await this.prisma.paymentTransaction.findUnique({
+      where: { id },
+    });
+    if (!current?.authority || current.status === 'PAID') return;
+    const authority = current.authority;
+    try {
+      let refId = current.refId;
+      if (current.provider === 'SNAPPPAY') {
+        const { status } = await this.snappPay.getStatus(authority);
+        if (status === 'CANCEL' || status === 'REVERT') {
+          await this.failSnappAttempt(id, status);
+          return;
+        }
+        if (status === 'PENDING' && current.gatewayStatus === 'CALLBACK_OK') {
+          await this.snappPay.verifyAndSettle(authority);
+        } else if (status === 'VERIFY') await this.snappPay.settleVerified(authority);
+        else if (status !== 'SETTLE') return;
+      } else if (!refId) {
+        const verified =
+          current.provider === 'ZIBAL'
+            ? await this.paymentService.verifyZibalPayment({
+                trackId: authority,
+              })
+            : await this.paymentService.verifyZarinpalPayment({
+                authority,
+                amountToman: Math.round(Number(current.amount)),
+              });
+        refId = verified.refId;
+        await this.prisma.paymentTransaction.updateMany({
+          where: { id, status: { not: 'PAID' } },
+          data: { refId, gatewayStatus: 'VERIFIED' },
+        });
+      }
+      const finalized = await this.finalizePaid(id, refId);
+      if (finalized.paid) this.runPaidHooks(finalized.paid);
+    } catch (error) {
+      this.logger.error(
+        'Payment ' + id + ' needs reconciliation: ' + (error as Error).message,
+      );
+    }
+  }
 
   private runPaidHooks(paid: {
     orderId: string;
@@ -835,13 +537,10 @@ export class PaymentController {
     );
   }
 
-  /**
-   * Marks the order/payment PAID after Snapp Pay reported SETTLE. Same
-   * guarded-update + resurrection logic as the Zarinpal/Zibal callbacks, but
-   * split from the gateway calls: Snapp's verify/settle can take up to 30s, far
-   * longer than a DB transaction should be held open.
-   */
-  private async finalizeSnappPaid(paymentTransactionId: string) {
+  private async finalizePaid(
+    paymentTransactionId: string,
+    verifiedRef?: string | null,
+  ) {
     return this.prisma.$transaction(
       async (tx) => {
         const lookup = await tx.paymentTransaction.findUnique({
@@ -854,28 +553,33 @@ export class PaymentController {
 
         const current = await tx.paymentTransaction.findUnique({
           where: { id: paymentTransactionId },
-          include: { order: { include: { user: { select: { mobile: true } } } } },
+          include: {
+            order: { include: { user: { select: { mobile: true } } } },
+          },
         });
         if (!current) return { orderCode: null as string | null, paid: null };
 
         const orderId = current.orderId;
         const orderCode = current.order?.orderCode || orderId;
 
-        if (current.status === 'PAID' || current.order?.paymentStatus === 'PAID') {
-          if (current.gatewayStatus !== 'SETTLE') {
-            await tx.paymentTransaction.update({
-              where: { id: current.id },
-              data: { gatewayStatus: 'SETTLE' },
-            });
-          }
+        if (
+          current.status === 'PAID' ||
+          current.order?.paymentStatus === 'PAID'
+        ) {
           return { orderCode, paid: null };
         }
 
-        const refId = current.gatewayTransactionId ?? current.authority ?? null;
+        const refId =
+          verifiedRef ??
+          current.gatewayTransactionId ??
+          current.authority ??
+          null;
         const paidData = {
           status: 'PAID' as const,
           refId,
-          gatewayStatus: 'SETTLE',
+          retryAt: null,
+          gatewayStatus:
+            current.provider === 'SNAPPPAY' ? 'SETTLE' : 'VERIFIED',
           verifiedAt: new Date(),
         };
 
@@ -885,16 +589,18 @@ export class PaymentController {
         });
         const orderUpdate = await tx.order.updateMany({
           where: { id: orderId, paymentStatus: 'PENDING' },
-          data: { paymentStatus: 'PAID', orderStatus: 'PAID', paidAt: new Date() },
+          data: {
+            paymentStatus: 'PAID',
+            orderStatus: 'PAID',
+            paidAt: new Date(),
+          },
         });
 
         let settled = txUpdate.count > 0 && orderUpdate.count > 0;
 
         if (!settled) {
-          const resurrection = await this.orderReservation.confirmPaidAfterRelease(
-            tx,
-            orderId,
-          );
+          const resurrection =
+            await this.orderReservation.confirmPaidAfterRelease(tx, orderId);
           if (resurrection.resurrected) {
             await tx.paymentTransaction.updateMany({
               where: { id: current.id },
@@ -902,21 +608,25 @@ export class PaymentController {
             });
             await tx.order.updateMany({
               where: { id: orderId },
-              data: { paymentStatus: 'PAID', orderStatus: 'PAID', paidAt: new Date() },
+              data: {
+                paymentStatus: 'PAID',
+                orderStatus: 'PAID',
+                paidAt: new Date(),
+              },
             });
             settled = true;
             if (resurrection.stockShortages.length > 0) {
               this.logger.error(
-                `Order ${orderCode} paid via Snapp Pay after being released early (variants short on stock: ${resurrection.stockShortages.join(', ')}) — needs manual stock review`,
+                `Order ${orderCode} paid after being released early (variants short on stock: ${resurrection.stockShortages.join(', ')}) — needs manual stock review`,
               );
             } else {
               this.logger.warn(
-                `Order ${orderCode} paid via Snapp Pay after being released early by the reservation sweeper — resurrected successfully`,
+                `Order ${orderCode} paid after being released early by the reservation sweeper — resurrected successfully`,
               );
             }
           } else {
             this.logger.error(
-              `Order ${orderCode}: Snapp Pay settled (txn ${refId}) but the order could not be settled or resurrected — needs manual reconciliation`,
+              `Order ${orderCode}: gateway settled (txn ${refId}) but the order could not be settled or resurrected — needs manual reconciliation`,
             );
           }
         }
@@ -951,21 +661,21 @@ export class PaymentController {
       });
       if (!current?.order) return;
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${orderSettleLockKey(current.orderId)}))`;
-      const released = await this.orderReservation.releaseOrder(tx, current.orderId);
-      if (released) {
-        await this.restoreOrderToBasket(tx, current.orderId, current.order.userId);
-      }
+      await this.orderReservation.releaseOrder(tx, current.orderId, true);
       await tx.paymentTransaction.updateMany({
         where: { id: paymentTransactionId, status: { not: 'PAID' } },
-        data: { gatewayStatus },
+        data: { gatewayStatus, retryAt: null },
       });
     });
   }
 
   @Post('snapppay/callback')
-  @ApiOperation({ summary: 'Snapp Pay return URL (form POST: transactionId, state, amount)' })
+  @ApiOperation({
+    summary: 'Snapp Pay return URL (form POST: transactionId, state, amount)',
+  })
   async snappPayCallback(
-    @Body() body: { transactionId?: string; state?: string; amount?: string | number },
+    @Body()
+    body: { transactionId?: string; state?: string; amount?: string | number },
     @Query('lang') lang: string,
     @Res() res: Response,
   ) {
@@ -973,7 +683,9 @@ export class PaymentController {
     const language = lang || 'fa';
     const rawTransactionId = String(body?.transactionId ?? '').trim();
     const failedUrl = `${frontendUrl}/${language}/payment/failed${
-      rawTransactionId ? `?transactionId=${encodeURIComponent(rawTransactionId)}` : ''
+      rawTransactionId
+        ? `?transactionId=${encodeURIComponent(rawTransactionId)}`
+        : ''
     }`;
     const resultUrl = (orderCode: string) =>
       `${frontendUrl}/${language}/payment/result/${encodeURIComponent(orderCode)}`;
@@ -998,14 +710,21 @@ export class PaymentController {
       if (!current) return { kind: 'missing' as const };
 
       const orderCode = current.order?.orderCode || current.orderId;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${orderSettleLockKey(current.orderId)}))`;
       if (current.status === 'PAID') {
         return { kind: 'done' as const, orderCode };
       }
       // Snapp says verify must be called a single time, even if the return
       // URL is hit repeatedly — only the first callback gets to claim it.
       const claimed = await tx.paymentTransaction.updateMany({
-        where: { id: current.id, status: 'INITIATED', gatewayStatus: null },
-        data: { gatewayStatus: 'CALLBACK_RECEIVED' },
+        where: { id: current.id, status: { not: 'PAID' }, gatewayStatus: null },
+        data: {
+          gatewayStatus:
+            String(body?.state ?? '').toUpperCase() === 'OK'
+              ? 'CALLBACK_OK'
+              : 'CALLBACK_RECEIVED',
+          retryAt: new Date(Date.now() + 300000),
+        },
       });
       if (claimed.count === 0) {
         return { kind: 'done' as const, orderCode };
@@ -1025,55 +744,17 @@ export class PaymentController {
       return redirect(resultUrl(claim.orderCode));
     }
 
-    // Phase 2 — talk to Snapp Pay (verify -> settle) outside any DB transaction.
-    const state = String(body?.state ?? '').toUpperCase();
-    try {
-      if (state !== 'OK') {
-        // Don't take a plain "FAILED" form post on faith: only an actual
-        // VERIFY/SETTLE state at Snapp should keep the order alive.
-        const status = await this.snappPay
-          .getStatus(claim.paymentToken)
-          .catch(() => null);
-        if (status?.status !== 'VERIFY' && status?.status !== 'SETTLE') {
-          await this.failSnappAttempt(
-            claim.paymentTransactionId,
-            status?.status ?? 'FAILED',
-          );
-          return redirect(resultUrl(claim.orderCode));
-        }
-      }
-      await this.snappPay.verifyAndSettle(claim.paymentToken);
-    } catch (err) {
-      const status = await this.snappPay
-        .getStatus(claim.paymentToken)
-        .catch(() => null);
-      if (status?.status === 'SETTLE') {
-        // actually went through — fall through to finalize below
-      } else if (status?.status === 'VERIFY') {
-        // Money is held but settle did not complete: keep the order for the
-        // admin to reconcile instead of releasing stock for a charged customer.
-        await this.prisma.paymentTransaction.update({
-          where: { id: claim.paymentTransactionId },
-          data: { gatewayStatus: 'VERIFY' },
-        });
-        this.logger.error(
-          `Order ${claim.orderCode}: Snapp Pay verified but settle failed (${(err as Error).message}) — needs reconciliation from the admin panel`,
-        );
-        return redirect(resultUrl(claim.orderCode));
-      } else {
-        this.logger.warn(
-          `Order ${claim.orderCode}: Snapp Pay verify failed (${(err as Error).message}), status=${status?.status ?? 'unknown'}`,
-        );
-        await this.failSnappAttempt(
-          claim.paymentTransactionId,
-          status?.status ?? 'VERIFY_FAILED',
-        );
-        return redirect(resultUrl(claim.orderCode));
-      }
+    if (String(body?.state ?? '').toUpperCase() !== 'OK') {
+      await this.recoverPayment(claim.paymentTransactionId);
+      return redirect(resultUrl(claim.orderCode));
     }
-
-    // Phase 3 — Snapp settled: mark the order paid.
-    const finalized = await this.finalizeSnappPaid(claim.paymentTransactionId);
+    try {
+      await this.snappPay.verifyAndSettle(claim.paymentToken);
+    } catch {
+      await this.recoverPayment(claim.paymentTransactionId);
+      return redirect(resultUrl(claim.orderCode));
+    }
+    const finalized = await this.finalizePaid(claim.paymentTransactionId);
     if (finalized.paid) this.runPaidHooks(finalized.paid);
     return redirect(resultUrl(finalized.orderCode ?? claim.orderCode));
   }
@@ -1086,7 +767,9 @@ export class PaymentController {
   @Post('snapppay/:paymentTransactionId/reconcile')
   @UseGuards(AuthGuard('jwt'))
   @ApiBearerAuth()
-  @ApiOperation({ summary: 'Admin: reconcile a Snapp Pay transaction with Snapp' })
+  @ApiOperation({
+    summary: 'Admin: reconcile a Snapp Pay transaction with Snapp',
+  })
   async reconcileSnappPay(
     @Req() req: any,
     @Param('paymentTransactionId') paymentTransactionId: string,
@@ -1094,7 +777,11 @@ export class PaymentController {
     if (!this.canWritePayments(req.user)) throw new ForbiddenException();
 
     const current = await this.prisma.paymentTransaction.findFirst({
-      where: { id: paymentTransactionId, provider: 'SNAPPPAY', isDeleted: false },
+      where: {
+        id: paymentTransactionId,
+        provider: 'SNAPPPAY',
+        isDeleted: false,
+      },
       select: { id: true, authority: true, status: true },
     });
     if (!current?.authority) {
@@ -1109,18 +796,19 @@ export class PaymentController {
         await this.snappPay.verifyAndSettle(current.authority);
         remote = 'SETTLE';
       } else if (remote === 'VERIFY') {
-        await this.snappPay.settle(current.authority);
+        await this.snappPay.settleVerified(current.authority);
         remote = 'SETTLE';
       }
 
       if (remote === 'SETTLE') {
-        const finalized = await this.finalizeSnappPaid(current.id);
+        const finalized = await this.finalizePaid(current.id);
         if (finalized.paid) this.runPaidHooks(finalized.paid);
         return { status: remote, finalized: true };
       }
 
-      // CANCEL / REVERT / anything else: Snapp no longer holds a payment.
-      await this.failSnappAttempt(current.id, remote);
+      if (remote === 'CANCEL' || remote === 'REVERT') {
+        await this.failSnappAttempt(current.id, remote);
+      }
       return { status: remote, finalized: false };
     }
 

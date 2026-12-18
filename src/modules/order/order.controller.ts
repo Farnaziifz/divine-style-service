@@ -77,8 +77,9 @@ export class OrderController {
       select: { value: true },
     });
     const packagingUnit = Number(setting?.value) || 0;
-    const quantity = order.items.reduce((s: number, it: any) => s + it.quantity, 0);
-    const costOfGoods = order.items.reduce(
+    const soldItems = order.orderStatus === OrderStatus.CANCELED ? [] : order.items;
+    const quantity = soldItems.reduce((s: number, it: any) => s + it.quantity, 0);
+    const costOfGoods = soldItems.reduce(
       (s: number, it: any) =>
         s + it.quantity * this.toNumber(it.costPrice ?? it.product?.costPrice),
       0,
@@ -92,7 +93,9 @@ export class OrderController {
       itemsQuantity: quantity,
       costOfGoods,
       packagingCostForProfit: packagingUnit * quantity,
-      netProfit: payable - shipping - costOfGoods - packagingUnit * quantity,
+      netProfit: order.orderStatus === OrderStatus.CANCELED
+        ? 0
+        : payable - shipping - costOfGoods - packagingUnit * quantity,
       /** سهم کیف پول (در Order ذخیره نشده؛ از اختلاف مبالغ استخراج می‌شود) */
       walletApplied: Math.max(0, total - discount + shipping + packaging - payable),
     };
@@ -195,6 +198,7 @@ export class OrderController {
               refId: true,
               gatewayTransactionId: true,
               gatewayStatus: true,
+              retryAt: true,
               createdAt: true,
               verifiedAt: true,
             },
@@ -207,7 +211,8 @@ export class OrderController {
       data: data.map((o) => ({
         id: o.id,
         orderCode: o.orderCode,
-        paymentStatus: o.paymentStatus,
+        paymentStatus: o.paymentStatus === 'FAILED' && o.payments.some(p => p.retryAt)
+          ? 'PENDING' : o.paymentStatus,
         orderStatus: o.orderStatus,
         totalAmount: this.toNumber(o.totalAmount),
         discountCode: o.discountCode,
@@ -321,6 +326,7 @@ export class OrderController {
             refId: true,
             gatewayTransactionId: true,
             gatewayStatus: true,
+            retryAt: true,
             createdAt: true,
             verifiedAt: true,
           },
@@ -349,7 +355,8 @@ export class OrderController {
     return {
       id: order.id,
       orderCode: order.orderCode,
-      paymentStatus: order.paymentStatus,
+      paymentStatus: order.paymentStatus === 'FAILED' && order.payments.some(p => p.retryAt)
+          ? 'PENDING' : order.paymentStatus,
       orderStatus: order.orderStatus,
       totalAmount: this.toNumber(order.totalAmount),
       discountCode: order.discountCode,

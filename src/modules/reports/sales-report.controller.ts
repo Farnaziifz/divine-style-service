@@ -13,6 +13,25 @@ import { Prisma } from '@prisma/client';
 import { toJalaali, toGregorian, jalaaliMonthLength } from 'jalaali-js';
 import { PrismaService } from '../shared/prisma/prisma.service';
 
+// A settled payment stays PAID after an admin cancellation.
+const onlineSale = {
+  isDeleted: false,
+  paymentStatus: 'PAID',
+  orderStatus: { not: 'CANCELED' },
+} as const;
+const onlineSaleSql = Prisma.sql`
+  o."isDeleted" = false AND o."paymentStatus" = 'PAID' AND o."orderStatus" <> 'CANCELED'
+`;
+
+// totalAmount already uses sale prices. Allocate only the remaining order
+// discount across active items, keeping precision until aggregation.
+const itemRevenueSql = Prisma.sql`
+  COALESCE(oi."unitDiscountPrice", oi."unitPrice") * oi."quantity"
+  * CASE WHEN o."totalAmount" > 0
+      THEN 1 - o."discountAmount" / o."totalAmount"
+      ELSE 1 END
+`;
+
 const JALALI_MONTH_NAMES = [
   'فروردین',
   'اردیبهشت',
@@ -127,8 +146,7 @@ export class AdminSalesReportController {
     const { start, end } = this.getRange(from, to);
 
     const where = {
-      isDeleted: false,
-      paymentStatus: 'PAID' as const,
+      ...onlineSale,
       paidAt: { gte: start, lte: end },
     };
 
@@ -160,8 +178,7 @@ export class AdminSalesReportController {
         INNER JOIN "Product" p ON p.id = oi."productId"
         WHERE
           oi."isDeleted" = false
-          AND o."isDeleted" = false
-          AND o."paymentStatus" = 'PAID'
+          AND ${onlineSaleSql}
           AND o."paidAt" IS NOT NULL
           AND o."paidAt" >= ${start}
           AND o."paidAt" <= ${end}
@@ -214,8 +231,7 @@ export class AdminSalesReportController {
     const { start, end } = this.getRange(from, to);
 
     const where = {
-      isDeleted: false,
-      paymentStatus: 'PAID' as const,
+      ...onlineSale,
       paidAt: { gte: start, lte: end },
     };
 
@@ -237,8 +253,7 @@ export class AdminSalesReportController {
           INNER JOIN "Product" p ON p.id = oi."productId"
           WHERE
             oi."isDeleted" = false
-            AND o."isDeleted" = false
-            AND o."paymentStatus" = 'PAID'
+            AND ${onlineSaleSql}
             AND o."paidAt" IS NOT NULL
             AND o."paidAt" >= ${start}
             AND o."paidAt" <= ${end}
@@ -311,10 +326,9 @@ export class AdminSalesReportController {
         to_char(date_trunc('day', ("paidAt" AT TIME ZONE ${tz})), 'YYYY-MM-DD') AS day,
         COUNT(*)::bigint AS orders_count,
         COALESCE(SUM("payableAmount"), 0)::numeric AS payable_amount
-      FROM "Order"
+      FROM "Order" o
       WHERE
-        "isDeleted" = false
-        AND "paymentStatus" = 'PAID'
+        ${onlineSaleSql}
         AND "paidAt" IS NOT NULL
         AND "paidAt" >= ${start}
         AND "paidAt" <= ${end}
@@ -364,10 +378,9 @@ export class AdminSalesReportController {
         to_char(date_trunc('day', ("paidAt" AT TIME ZONE 'Asia/Tehran')), 'YYYY-MM-DD') AS day,
         COUNT(*)::bigint AS orders_count,
         COALESCE(SUM("payableAmount"), 0)::numeric AS payable_amount
-      FROM "Order"
+      FROM "Order" o
       WHERE
-        "isDeleted" = false
-        AND "paymentStatus" = 'PAID'
+        ${onlineSaleSql}
         AND "paidAt" IS NOT NULL
         AND "paidAt" >= ${start}
         AND "paidAt" < ${end}
@@ -428,10 +441,9 @@ export class AdminSalesReportController {
           to_char(date_trunc('day', ("paidAt" AT TIME ZONE 'Asia/Tehran')), 'YYYY-MM-DD') AS day,
           COUNT(*)::bigint AS orders_count,
           COALESCE(SUM("payableAmount"), 0)::numeric AS payable_amount
-        FROM "Order"
+        FROM "Order" o
         WHERE
-          "isDeleted" = false
-          AND "paymentStatus" = 'PAID'
+          ${onlineSaleSql}
           AND "paidAt" IS NOT NULL
           AND "paidAt" >= ${start}
           AND "paidAt" < ${end}
@@ -531,10 +543,9 @@ export class AdminSalesReportController {
           COUNT(*)::bigint AS orders_count,
           COALESCE(SUM("payableAmount"), 0)::numeric AS payable_amount,
           COALESCE(SUM("shippingCost"), 0)::numeric AS shipping_cost
-        FROM "Order"
+        FROM "Order" o
         WHERE
-          "isDeleted" = false
-          AND "paymentStatus" = 'PAID'
+          ${onlineSaleSql}
           AND "paidAt" IS NOT NULL
           AND "paidAt" >= ${start}
           AND "paidAt" < ${end}
@@ -553,8 +564,7 @@ export class AdminSalesReportController {
         INNER JOIN "Product" p ON p.id = oi."productId"
         WHERE
           oi."isDeleted" = false
-          AND o."isDeleted" = false
-          AND o."paymentStatus" = 'PAID'
+          AND ${onlineSaleSql}
           AND o."paidAt" IS NOT NULL
           AND o."paidAt" >= ${start}
           AND o."paidAt" < ${end}
@@ -610,8 +620,7 @@ export class AdminSalesReportController {
   /** مجموع فروش و سود سایت + حضوری/اینستا در بازهٔ [start, end). */
   private async monthTotals(start: Date, end: Date, packagingCost: number) {
     const where = {
-      isDeleted: false,
-      paymentStatus: 'PAID' as const,
+      ...onlineSale,
       paidAt: { gte: start, lt: end },
     };
 
@@ -637,8 +646,7 @@ export class AdminSalesReportController {
         INNER JOIN "Product" p ON p.id = oi."productId"
         WHERE
           oi."isDeleted" = false
-          AND o."isDeleted" = false
-          AND o."paymentStatus" = 'PAID'
+          AND ${onlineSaleSql}
           AND o."paidAt" IS NOT NULL
           AND o."paidAt" >= ${start}
           AND o."paidAt" < ${end}
@@ -760,10 +768,9 @@ export class AdminSalesReportController {
           COUNT(*)::bigint AS orders_count,
           COALESCE(SUM("payableAmount"), 0)::numeric AS payable_amount,
           COALESCE(SUM("shippingCost"), 0)::numeric AS shipping_cost
-        FROM "Order"
+        FROM "Order" o
         WHERE
-          "isDeleted" = false
-          AND "paymentStatus" = 'PAID'
+          ${onlineSaleSql}
           AND "paidAt" IS NOT NULL
           AND "paidAt" >= ${start}
           AND "paidAt" < ${end}
@@ -781,8 +788,7 @@ export class AdminSalesReportController {
         INNER JOIN "Product" p ON p.id = oi."productId"
         WHERE
           oi."isDeleted" = false
-          AND o."isDeleted" = false
-          AND o."paymentStatus" = 'PAID'
+          AND ${onlineSaleSql}
           AND o."paidAt" IS NOT NULL
           AND o."paidAt" >= ${start}
           AND o."paidAt" < ${end}
@@ -824,7 +830,7 @@ export class AdminSalesReportController {
           oi."productId" AS product_id,
           MAX(oi."title") AS title,
           COALESCE(SUM(oi."quantity"), 0)::bigint AS quantity,
-          COALESCE(SUM((COALESCE(oi."unitDiscountPrice", oi."unitPrice")) * oi."quantity"), 0)::numeric AS revenue,
+          COALESCE(SUM(${itemRevenueSql}), 0)::numeric AS revenue,
           COALESCE(SUM(oi."quantity" * COALESCE(oi."costPrice", p."costPrice")), 0)::numeric AS cost_of_goods,
           COUNT(DISTINCT oi."orderId")::bigint AS orders_count
         FROM "OrderItem" oi
@@ -832,8 +838,7 @@ export class AdminSalesReportController {
         INNER JOIN "Product" p ON p.id = oi."productId"
         WHERE
           oi."isDeleted" = false
-          AND o."isDeleted" = false
-          AND o."paymentStatus" = 'PAID'
+          AND ${onlineSaleSql}
           AND o."paidAt" IS NOT NULL
           AND o."paidAt" >= ${start}
           AND o."paidAt" < ${end}
@@ -960,8 +965,7 @@ export class AdminSalesReportController {
     const q = (search ?? '').trim();
 
     const where: Prisma.OrderWhereInput = {
-      isDeleted: false,
-      paymentStatus: 'PAID',
+      ...onlineSale,
       paidAt: { gte: start, lte: end },
       ...(q
         ? {
@@ -1060,14 +1064,13 @@ export class AdminSalesReportController {
         oi."productId" AS product_id,
         MAX(oi."title") AS title,
         COALESCE(SUM(oi."quantity"), 0)::bigint AS quantity,
-        COALESCE(SUM((COALESCE(oi."unitDiscountPrice", oi."unitPrice")) * oi."quantity"), 0)::numeric AS revenue,
+        COALESCE(SUM(${itemRevenueSql}), 0)::numeric AS revenue,
         COUNT(DISTINCT oi."orderId")::bigint AS orders_count
       FROM "OrderItem" oi
       INNER JOIN "Order" o ON o.id = oi."orderId"
       WHERE
         oi."isDeleted" = false
-        AND o."isDeleted" = false
-        AND o."paymentStatus" = 'PAID'
+        AND ${onlineSaleSql}
         AND o."paidAt" IS NOT NULL
         AND o."paidAt" >= ${start}
         AND o."paidAt" <= ${end}

@@ -648,6 +648,8 @@ model OrderComment {
 }
 
 model PaymentTransaction {
+  retryAt DateTime?
+  @@index([retryAt])
   id         String                   @id @default(uuid()) @db.Uuid
   orderId    String                   @db.Uuid
   order      Order                    @relation(fields: [orderId], references: [id], onDelete: Cascade)
@@ -953,6 +955,8 @@ enum CreditLedgerReason {
 }
 
 model CreditLedgerEntry {
+  checkoutOrderId String? @db.Uuid
+  @@index([checkoutOrderId])
   id                    String               @id @default(uuid()) @db.Uuid
   walletId              String               @db.Uuid
   wallet                Wallet               @relation(fields: [walletId], references: [id], onDelete: Cascade)

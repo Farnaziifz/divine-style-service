@@ -1,3 +1,4 @@
+import { mockPaymentsEnabled } from './payment-mode';
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 
@@ -13,9 +14,12 @@ export type PaymentVerifyResult = {
 
 @Injectable()
 export class PaymentService {
+  onModuleInit() {
+    this.isMockMode();
+  }
+
   isMockMode() {
-    const mode = (process.env.PAYMENT_MODE ?? 'mock').toLowerCase();
-    return mode === 'mock';
+    return mockPaymentsEnabled();
   }
 
   private getZarinpalMerchantId() {
@@ -88,6 +92,7 @@ export class PaymentService {
     };
 
     const response = await fetch(endpoints.request, {
+      signal: AbortSignal.timeout(15000),
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -131,6 +136,7 @@ export class PaymentService {
     };
 
     const response = await fetch(endpoints.verify, {
+      signal: AbortSignal.timeout(15000),
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -172,6 +178,7 @@ export class PaymentService {
     };
 
     const response = await fetch(endpoints.request, {
+      signal: AbortSignal.timeout(15000),
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -213,6 +220,7 @@ export class PaymentService {
     };
 
     const response = await fetch(endpoints.verify, {
+      signal: AbortSignal.timeout(15000),
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),

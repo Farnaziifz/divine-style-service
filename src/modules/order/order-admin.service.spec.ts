@@ -61,11 +61,13 @@ describe('OrderAdminService', () => {
   it('recalculates totals when an item is deleted and returns stock', async () => {
     const { svc, state } = makeService(baseOrder, items());
     const res = await svc.deleteItem('DV-1', 'i1', true);
-    // total = 100 (i2 با تخفیف)، تخفیف ثابت 50 → 100-50+20+10 = 80، سهم کیف پول 30 → 50
+    // total 300 → 100؛ تخفیف 50 به نسبت کم می‌شود: 50×100/300 = 16.67
+    // 100-16.67+20+10 = 113.33، سهم کیف پول 30 → 83.33 از درگاه
     expect(state.order.totalAmount).toBe(100);
-    expect(state.order.payableAmount).toBe(50);
+    expect(state.order.discountAmount).toBe(16.67);
+    expect(state.order.payableAmount).toBe(83.33);
     expect(state.stock.get('v1')).toBe(2);
-    expect(res.gatewayRefundDue).toBe(200);
+    expect(res.gatewayRefundDue).toBe(166.67);
     expect(res.walletRefundDue).toBe(0);
   });
 

@@ -1,3 +1,4 @@
+import { mockPaymentsEnabled } from './payment-mode';
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { randomInt } from 'crypto';
 import { PrismaService } from '../shared/prisma/prisma.service';
@@ -64,7 +65,7 @@ export class SnappPayService {
   // ---------------------------------------------------------------- config
 
   isMockMode() {
-    return (process.env.PAYMENT_MODE ?? 'mock').toLowerCase() === 'mock';
+    return mockPaymentsEnabled();
   }
 
   /** Which env vars are present — surfaced in the admin panel (never their values). */
@@ -328,12 +329,16 @@ export class SnappPayService {
     await this.call('POST', '/api/online/payment/v1/verify', {
       body: { paymentToken },
       timeoutMs: VERIFY_TIMEOUT_MS,
+      requireSuccess: true,
     });
   }
 
   async settle(paymentToken: string): Promise<void> {
     if (this.isMockMode()) return;
-    await this.call('POST', '/api/online/payment/v1/settle', { body: { paymentToken } });
+    await this.call('POST', '/api/online/payment/v1/settle', {
+      body: { paymentToken },
+      requireSuccess: true,
+    });
   }
 
   async getStatus(paymentToken: string): Promise<{
@@ -392,7 +397,8 @@ export class SnappPayService {
         break;
       } catch (err) {
         const status = await this.getStatus(paymentToken).catch(() => null);
-        if (status?.status === 'VERIFY' || status?.status === 'SETTLE') {
+        if (status?.status === 'SETTLE') return;
+        if (status?.status === 'VERIFY') {
           verified = true;
         } else if (status?.status !== 'PENDING') {
           throw err;
@@ -403,6 +409,12 @@ export class SnappPayService {
       throw new BadRequestException('تأیید (verify) اسنپ‌پی کامل نشد');
     }
 
+    await this.settleVerified(paymentToken);
+  }
+
+  /** Use this for transactions already reported as VERIFY by Get Payment Status. */
+  async settleVerified(paymentToken: string): Promise<void> {
+    if (this.isMockMode()) return;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         await this.settle(paymentToken);
@@ -410,7 +422,7 @@ export class SnappPayService {
       } catch (err) {
         const status = await this.getStatus(paymentToken).catch(() => null);
         if (status?.status === 'SETTLE') return;
-        if (status?.status !== 'VERIFY' && attempt === 2) throw err;
+        if (status?.status !== 'VERIFY') throw err;
       }
     }
     throw new BadRequestException('تسویه (settle) اسنپ‌پی کامل نشد');

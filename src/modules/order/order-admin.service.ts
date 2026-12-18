@@ -167,7 +167,12 @@ export class OrderAdminService {
     if (overrides.discountAmount != null && overrides.discountAmount > total) {
       throw new BadRequestException('مبلغ تخفیف نمی‌تواند از جمع آیتم‌ها بیشتر باشد');
     }
-    // تخفیف ثابت قبلی هیچ‌وقت از جمع جدید بیشتر نمی‌شود
+    // تخفیف روی کل سبد پخش شده بود؛ با کم/زیاد شدن آیتم‌ها (و بدون override دستی ادمین)
+    // همان سهم تخفیف هم کم می‌شود تا مبلغ برگشتی به مشتری، قیمت بعد از تخفیف باشد نه قیمت کامل.
+    if (overrides.discountAmount == null && before.totalAmount > 0 && discount > 0) {
+      discount = round((discount * total) / before.totalAmount);
+    }
+    // تخفیف هیچ‌وقت از جمع جدید بیشتر نمی‌شود
     discount = Math.min(discount, total);
 
     const remaining = round(total - discount + shipping + packaging);

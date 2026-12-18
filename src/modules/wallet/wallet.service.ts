@@ -437,6 +437,7 @@ export class WalletService {
     tx: Prisma.TransactionClient,
     userId: string,
     amountCents: number,
+    checkoutOrderId: string,
   ): Promise<void> {
     if (amountCents <= 0) return;
     const amountToman = fromCents(amountCents);
@@ -454,6 +455,7 @@ export class WalletService {
     await tx.creditLedgerEntry.create({
       data: {
         walletId: wallet.id,
+        checkoutOrderId,
         amount: new Prisma.Decimal(-amountToman),
         reason: CreditLedgerReason.USED,
       },

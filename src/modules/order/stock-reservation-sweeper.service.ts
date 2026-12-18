@@ -28,16 +28,18 @@ export class StockReservationSweeperService {
     const now = new Date();
     const expired = await this.prisma.tempBasketItem.findMany({
       where: { isDeleted: false, reservedUntil: { lte: now } },
-      select: { id: true, productVariantId: true, quantity: true },
+      select: { id: true, productVariantId: true, quantity: true, basket: { select: { userId: true } } },
     });
     if (expired.length === 0) return;
 
     let released = 0;
     for (const item of expired) {
       await this.prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`checkout:${item.basket.userId}`}))`;
         const claim = await tx.tempBasketItem.updateMany({
           where: {
             id: item.id,
+            quantity: item.quantity,
             isDeleted: false,
             reservedUntil: { lte: now },
           },

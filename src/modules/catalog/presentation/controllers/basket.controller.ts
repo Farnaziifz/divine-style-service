@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Controller,
   Delete,
   Get,
@@ -148,17 +149,26 @@ export class BasketController {
     return res.count > 0;
   }
 
-  private async getOrCreateActiveBasket(userId: string) {
-    const existing = await this.prisma.tempBasket.findFirst({
+  // Serialize all changes for one customer, including creation of the first
+  // basket. Checkout and payment recovery use the same transaction lock.
+  private async lockBasket(tx: Prisma.TransactionClient, userId: string) {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`checkout:${userId}`}))`;
+    return tx.tempBasket.findFirst({
       where: { userId, isDeleted: false },
       orderBy: { createdAt: 'desc' },
       select: { id: true },
     });
-    if (existing) return existing;
-    return this.prisma.tempBasket.create({
-      data: { userId },
-      select: { id: true },
-    });
+  }
+
+  private checkBasketVersion(
+    items: { id: string; quantity: number }[],
+    expected?: string,
+  ) {
+    if (expected == null) return;
+    const version = items.map(i => `${i.id}:${i.quantity}`).sort().join('|');
+    if (version !== expected) {
+      throw new ConflictException('سبد خرید تغییر کرده است. لطفاً تعداد و مبلغ را دوباره بررسی کنید.');
+    }
   }
 
   private async getBasketResponse(userId: string) {
@@ -328,7 +338,6 @@ export class BasketController {
   @ApiOperation({ summary: 'Add item to basket (upsert)' })
   async upsertItem(@Req() req: any, @Body() dto: UpsertBasketItemDto) {
     const userId = req.user.id;
-    const basket = await this.getOrCreateActiveBasket(userId);
 
     const quantity = dto.quantity ?? 1;
     if (quantity < 1) throw new BadRequestException('quantity must be >= 1');
@@ -359,6 +368,8 @@ export class BasketController {
     }
 
     await this.prisma.$transaction(async (tx) => {
+      const basket = (await this.lockBasket(tx, userId)) ??
+        (await tx.tempBasket.create({ data: { userId }, select: { id: true } }));
       const reserved = await tx.productVariant.updateMany({
         where: { id: variant.id, isDeleted: false, stock: { gte: quantity } },
         data: { stock: { decrement: quantity } },
@@ -423,14 +434,9 @@ export class BasketController {
     @Body() dto: UpdateBasketItemDto,
   ) {
     const userId = req.user.id;
-    const basket = await this.prisma.tempBasket.findFirst({
-      where: { userId, isDeleted: false },
-      orderBy: { createdAt: 'desc' },
-      select: { id: true },
-    });
-    if (!basket) throw new BadRequestException('Basket not found');
-
     await this.prisma.$transaction(async (tx) => {
+      const basket = await this.lockBasket(tx, userId);
+      if (!basket) throw new BadRequestException('Basket not found');
       const item = await tx.tempBasketItem.findFirst({
         where: { id, basketId: basket.id, isDeleted: false },
         select: { productVariantId: true, quantity: true },
@@ -472,24 +478,21 @@ export class BasketController {
   @ApiOperation({ summary: 'Remove item from basket (soft delete)' })
   async removeItem(@Req() req: any, @Param('id') id: string) {
     const userId = req.user.id;
-    const basket = await this.prisma.tempBasket.findFirst({
-      where: { userId, isDeleted: false },
-      orderBy: { createdAt: 'desc' },
-      select: { id: true },
-    });
-    if (!basket) return this.getBasketResponse(userId);
-
     await this.prisma.$transaction(async (tx) => {
+      const basket = await this.lockBasket(tx, userId);
+      if (!basket) return;
       const item = await tx.tempBasketItem.findFirst({
         where: { id, basketId: basket.id, isDeleted: false },
         select: { productVariantId: true, quantity: true },
       });
       if (!item) return;
 
-      await tx.tempBasketItem.updateMany({
-        where: { id, basketId: basket.id, isDeleted: false },
+      // Only the request that removed the reservation may return its stock.
+      const removed = await tx.tempBasketItem.updateMany({
+        where: { id, basketId: basket.id, isDeleted: false, quantity: item.quantity },
         data: { isDeleted: true, deletedAt: new Date() },
       });
+      if (!removed.count) return;
       await tx.productVariant.updateMany({
         where: { id: item.productVariantId, isDeleted: false },
         data: { stock: { increment: item.quantity } },
@@ -565,6 +568,7 @@ export class BasketController {
       },
     });
 
+    this.checkBasketVersion(basket?.items ?? [], dto.basketVersion);
     if (!basket || basket.items.length === 0) {
       throw new BadRequestException('Basket is empty');
     }
@@ -891,32 +895,7 @@ export class BasketController {
           ? requestedProvider
           : defaultProvider;
 
-      // Every checkout call creates its own order — no reusing a prior gateway
-      // authority (they go stale fast and the gateway rejects old ones as
-      // "expired"). Any earlier attempt by this user still sitting in
-      // PENDING_PAYMENT past this window is abandoned; release it before
-      // creating the new order below (the background sweeper also does this
-      // globally, but we don't want to wait on it here).
-      const stalePending = await tx.paymentTransaction.findMany({
-        where: {
-          isDeleted: false,
-          provider: paymentProvider as any,
-          status: 'INITIATED',
-          createdAt: { lt: new Date(Date.now() - RESERVATION_TTL_MS) },
-          order: {
-            isDeleted: false,
-            userId,
-            paymentStatus: 'PENDING',
-            orderStatus: 'PENDING_PAYMENT',
-          },
-        },
-        select: { orderId: true },
-      });
-
-      for (const stale of stalePending) {
-        await this.orderReservation.releaseOrder(tx, stale.orderId);
-      }
-
+      // Expired orders are released centrally by StockReservationSweeperService.
       const basket = await tx.tempBasket.findFirst({
         where: { userId, isDeleted: false },
         orderBy: { createdAt: 'desc' },
@@ -934,6 +913,7 @@ export class BasketController {
         },
       });
 
+      this.checkBasketVersion(basket?.items ?? [], dto.basketVersion);
       if (!basket || basket.items.length === 0) {
         throw new BadRequestException('Basket is empty');
       }
@@ -1195,7 +1175,7 @@ export class BasketController {
       }
 
       if (walletAmountApplied > 0) {
-        await this.walletService.debitForCheckout(tx, userId, walletAmountApplied);
+        await this.walletService.debitForCheckout(tx, userId, walletAmountApplied, order.id);
       }
 
       await tx.orderItem.createMany({
@@ -1324,55 +1304,7 @@ export class BasketController {
       }
     } catch (e) {
       await this.prisma.$transaction(async (tx) => {
-        await this.orderReservation.releaseOrder(tx, baseResult.orderId);
-
-        const orderItems = await tx.orderItem.findMany({
-          where: { orderId: baseResult.orderId, isDeleted: false },
-          select: { productVariantId: true, quantity: true },
-        });
-        const quantityByVariant = new Map<string, number>();
-        for (const item of orderItems) {
-          quantityByVariant.set(
-            item.productVariantId,
-            (quantityByVariant.get(item.productVariantId) ?? 0) + item.quantity,
-          );
-        }
-
-        const basketToRestore = await tx.tempBasket.findFirst({
-          where: { userId },
-          orderBy: { createdAt: 'desc' },
-        });
-        if (basketToRestore) {
-          await tx.tempBasket.updateMany({
-            where: { id: basketToRestore.id },
-            data: { isDeleted: false, deletedAt: null },
-          });
-          for (const [
-            productVariantId,
-            quantity,
-          ] of quantityByVariant.entries()) {
-            await tx.tempBasketItem.upsert({
-              where: {
-                basketId_productVariantId: {
-                  basketId: basketToRestore.id,
-                  productVariantId,
-                },
-              },
-              update: {
-                isDeleted: false,
-                deletedAt: null,
-                quantity,
-                reservedUntil: reservationDeadline(),
-              },
-              create: {
-                basketId: basketToRestore.id,
-                productVariantId,
-                quantity,
-                reservedUntil: reservationDeadline(),
-              },
-            });
-          }
-        }
+        await this.orderReservation.releaseOrder(tx, baseResult.orderId, true);
       });
       throw e;
     }

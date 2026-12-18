@@ -3,6 +3,11 @@ import { IsIn, IsNumber, IsOptional, IsString, IsUUID, Min } from 'class-validat
 import { Type } from 'class-transformer';
 
 export class BasketCheckoutDto {
+  @ApiPropertyOptional({ description: 'Sorted basket item IDs and quantities as displayed' })
+  @IsOptional()
+  @IsString()
+  basketVersion?: string;
+
   @ApiProperty()
   @IsUUID()
   addressId: string;
