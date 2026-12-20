@@ -1238,7 +1238,7 @@ export class BasketController {
         : 'fa';
     const callbackUrl =
       baseResult.paymentProvider === 'SNAPPPAY'
-        ? `${backendUrl}/payments/snapppay/callback?lang=${requestedLang}`
+        ? this.snappPay.getCallbackUrl()
         : baseResult.paymentProvider === 'ZIBAL'
           ? `${backendUrl}/payments/zibal/callback?lang=${requestedLang}`
           : `${backendUrl}/payments/zarinpal/callback?lang=${requestedLang}`;

@@ -83,8 +83,16 @@ export class SnappPayService {
         SNAPPPAY_USERNAME: has('SNAPPPAY_USERNAME'),
         SNAPPPAY_PASSWORD: has('SNAPPPAY_PASSWORD'),
       },
-      callbackUrl: `${process.env.BACKEND_URL ?? 'http://localhost:3005'}/payments/snapppay/callback`,
+      callbackUrl: this.getCallbackUrl(),
     };
+  }
+
+  /** Use the same registered return URL for checkout and admin diagnostics. */
+  getCallbackUrl(): string {
+    const explicit = process.env.SNAPPPAY_RETURN_URL?.trim();
+    if (explicit) return explicit;
+    const backendUrl = (process.env.BACKEND_URL?.trim() || 'http://localhost:3005').replace(/\/+$/, '');
+    return `${backendUrl}/payments/snapppay/callback`;
   }
 
   isConfigured() {
