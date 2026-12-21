@@ -236,6 +236,8 @@ export class SnappPayService {
       timeoutMs?: number;
       /** Irreversible calls (cancel/update): only an explicit `successful: true` counts. */
       requireSuccess?: boolean;
+      /** Sanitized diagnostics for failed payment-token requests only. */
+      supportDiagnostics?: boolean;
     } = {},
   ): Promise<T> {
     const qs = opts.query ? `?${new URLSearchParams(opts.query).toString()}` : '';
@@ -268,8 +270,23 @@ export class SnappPayService {
         json?.errorData?.message ||
         json?.message ||
         `Snapp Pay request failed (${res.status})`;
-      this.logger.warn(`Snapp Pay ${path} -> ${res.status}: ${JSON.stringify(json)}`);
-      throw new SnappPayApiError(String(message), json?.errorData?.errorCode ?? res.status);
+      this.logger.warn(`Snapp Pay ${path} -> ${res.status}: ${JSON.stringify(redactSnappDiagnostics(json))}`);
+      const diagnostics = opts.supportDiagnostics
+        ? {
+            timestamp: new Date().toISOString(),
+            request: {
+              method,
+              url: `${this.baseUrl()}${path}${qs}`,
+              headers: { 'Content-Type': 'application/json', Authorization: '[REDACTED]' },
+              body: redactSnappDiagnostics(opts.body),
+            },
+            response: {
+              status: res.status,
+              body: redactSnappDiagnostics(json),
+            },
+          }
+        : undefined;
+      throw new SnappPayApiError(String(message), json?.errorData?.errorCode ?? res.status, diagnostics);
     }
     return json?.response as T;
   }
@@ -317,6 +334,7 @@ export class SnappPayService {
       'POST',
       '/api/online/payment/v1/token',
       {
+        supportDiagnostics: true,
         body: {
           ...params.payload,
           mobile: params.mobile,
@@ -547,11 +565,30 @@ export class SnappPayService {
   }
 }
 
+/** Keep credentials, tokens and customer contact data out of shopper-visible errors. */
+function redactSnappDiagnostics(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(redactSnappDiagnostics);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, child]) => [
+        key,
+        /token|secret|password|authorization|cookie|mobile|phone|email|paymentPageUrl/i.test(key)
+          ? '[REDACTED]'
+          : redactSnappDiagnostics(child),
+      ]),
+    );
+  }
+  return value;
+}
+
 export class SnappPayApiError extends BadRequestException {
   constructor(
     message: string,
     public readonly errorCode: number | string,
+    diagnostics?: unknown,
   ) {
-    super(message);
+    super(diagnostics
+      ? { message, error: 'Bad Request', statusCode: 400, errorCode, snappPay: diagnostics }
+      : message);
   }
 }
