@@ -27,6 +27,7 @@ import { WalletModule } from './modules/wallet/wallet.module';
 import { EventModule } from './modules/event/event.module';
 import { StyleGameModule } from './modules/style-game/style-game.module';
 import { ClosetModule } from './modules/closet/closet.module';
+import { SnappSearchModule } from './modules/snapp-search/snapp-search.module';
 
 @Module({
   imports: [
@@ -57,6 +58,7 @@ import { ClosetModule } from './modules/closet/closet.module';
     CustomerGroupModule,
     LoyaltyModule,
     TorobFeedModule,
+    SnappSearchModule,
     ReferralModule,
     WalletModule,
     EventModule,
