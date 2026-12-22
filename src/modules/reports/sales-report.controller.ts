@@ -1,3 +1,4 @@
+import { SnappFinanceService, tehranJalali } from '../snapp-finance/snapp-finance.service';
 import {
   BadRequestException,
   Controller,
@@ -50,7 +51,7 @@ const JALALI_MONTH_NAMES = [
 @ApiTags('Admin Reports')
 @Controller('admin/reports/sales')
 export class AdminSalesReportController {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: PrismaService, private readonly snappFinance: SnappFinanceService) {}
 
   private assertCanView(req: any) {
     const isAdmin = req.user?.role === 'ADMIN';
@@ -194,8 +195,9 @@ export class AdminSalesReportController {
     const quantity = itemAgg._sum.quantity ?? 0;
     const costOfGoods = Number(costRows[0]?.cost_of_goods ?? 0);
     const shippingCost = Number(orderAgg._sum.shippingCost ?? 0);
+    const snappFees = await this.snappFinance.fees(start, new Date(end.getTime() + 1));
     const netProfit = this.computeNetProfit({
-      payableAmount: Number(payable),
+      payableAmount: Number(payable) - snappFees.online,
       shippingCost,
       costOfGoods,
       quantity,
@@ -214,6 +216,7 @@ export class AdminSalesReportController {
       averageOrderValue: this.money(averageOrderValue),
       costOfGoods: this.money(costOfGoods),
       packagingCost: this.money(packagingCost * quantity),
+      snappFeeAmount: this.money(snappFees.online),
       netProfit: this.money(netProfit),
     };
   }
@@ -268,8 +271,9 @@ export class AdminSalesReportController {
 
     const onlinePayable = Number(orderAgg._sum.payableAmount ?? 0);
     const onlineQuantity = itemAgg._sum.quantity ?? 0;
+    const snappFees = await this.snappFinance.fees(start, end);
     const onlineNetProfit = this.computeNetProfit({
-      payableAmount: onlinePayable,
+      payableAmount: onlinePayable - snappFees.online,
       shippingCost: Number(orderAgg._sum.shippingCost ?? 0),
       costOfGoods: Number(costRows[0]?.cost_of_goods ?? 0),
       quantity: onlineQuantity,
@@ -286,6 +290,7 @@ export class AdminSalesReportController {
       online: {
         count: orderAgg._count.id ?? 0,
         payableAmount: this.money(onlinePayable),
+        snappFeeAmount: this.money(snappFees.online),
         netProfit: this.money(onlineNetProfit),
       },
       offline: {
@@ -599,6 +604,7 @@ export class AdminSalesReportController {
       }
     }
 
+    const yearFees = await this.snappFinance.fees(start, end);
     return {
       year: jy,
       data: buckets.map((b, i) => ({
@@ -607,7 +613,7 @@ export class AdminSalesReportController {
         ordersCount: b.ordersCount,
         payableAmount: b.payableAmount,
         netProfit: this.computeNetProfit({
-          payableAmount: b.payableAmount,
+          payableAmount: b.payableAmount - yearFees.rows.filter(r => r.source === 'ONLINE' && tehranJalali(r.paidAt).jm === i + 1).reduce((sum, r) => sum + r.feeAmount, 0),
           shippingCost: b.shippingCost,
           costOfGoods: b.costOfGoods,
           quantity: b.quantity,
@@ -658,6 +664,7 @@ export class AdminSalesReportController {
           totalAmount: true,
           discountAmount: true,
           commissionAmount: true,
+          snappFeeAmount: true,
           payableAmount: true,
           netAmount: true,
           costOfGoods: true,
@@ -671,8 +678,9 @@ export class AdminSalesReportController {
     const onlineCost = Number(costRows[0]?.cost_of_goods ?? 0);
     const onlineShipping = Number(orderAgg._sum.shippingCost ?? 0);
     const onlinePackaging = packagingCost * itemsCount;
+    const snappFees = await this.snappFinance.fees(start, end);
     const onlineNetProfit = this.computeNetProfit({
-      payableAmount: onlinePayable,
+      payableAmount: onlinePayable - snappFees.online,
       shippingCost: onlineShipping,
       costOfGoods: onlineCost,
       quantity: itemsCount,
@@ -696,6 +704,7 @@ export class AdminSalesReportController {
         averageOrderValue: ordersCount > 0 ? onlinePayable / ordersCount : 0,
         costOfGoods: onlineCost,
         packagingCost: onlinePackaging,
+        snappFeeAmount: snappFees.online,
         netProfit: onlineNetProfit,
       },
       offline: {
@@ -703,6 +712,7 @@ export class AdminSalesReportController {
         totalAmount: Number(offlineAgg._sum.totalAmount ?? 0),
         discountAmount: Number(offlineAgg._sum.discountAmount ?? 0),
         commissionAmount: Number(offlineAgg._sum.commissionAmount ?? 0),
+        snappFeeAmount: Number(offlineAgg._sum.snappFeeAmount ?? 0),
         payableAmount: offlinePayable,
         netAmount: offlineNetAmount,
         costOfGoods: offlineCost,
@@ -896,9 +906,11 @@ export class AdminSalesReportController {
       days[d - 1].offlinePayableAmount = Number(r.payable_amount);
       days[d - 1].offlineNetProfit = Number(r.net_amount) - Number(r.cost_of_goods);
     }
+    const monthlyFees = await this.snappFinance.fees(start, end);
     for (const entry of days) {
+      const dayFee = monthlyFees.rows.filter(r => r.source === 'ONLINE' && tehranJalali(r.paidAt).jd === entry.day).reduce((sum, r) => sum + r.feeAmount, 0);
       entry.onlineNetProfit = this.computeNetProfit({
-        payableAmount: entry.onlinePayableAmount,
+        payableAmount: entry.onlinePayableAmount - dayFee,
         shippingCost: onlineShippingByDay.get(entry.day) ?? 0,
         costOfGoods: onlineCostByDay.get(entry.day) ?? 0,
         quantity: onlineQuantityByDay.get(entry.day) ?? 0,
@@ -997,14 +1009,16 @@ export class AdminSalesReportController {
       this.getPackagingCost(),
     ]);
 
+    const detailFees = await this.snappFinance.fees(start, new Date(end.getTime() + 1));
     const data = orders.map((o) => {
+      const snappFeeAmount = detailFees.rows.find(r => r.sourceKey === `order:${o.id}`)?.feeAmount ?? 0;
       const quantity = o.items.reduce((sum, it) => sum + it.quantity, 0);
       const costOfGoods = o.items.reduce(
         (sum, it) => sum + it.quantity * Number(it.costPrice ?? it.product.costPrice),
         0,
       );
       const netProfit = this.computeNetProfit({
-        payableAmount: Number(o.payableAmount),
+        payableAmount: Number(o.payableAmount) - snappFeeAmount,
         shippingCost: Number(o.shippingCost),
         costOfGoods,
         quantity,
@@ -1012,6 +1026,7 @@ export class AdminSalesReportController {
       });
       return {
         orderId: o.id,
+        snappFeeAmount,
         orderCode: o.orderCode,
         paidAt: o.paidAt,
         customerName: [o.user?.name, o.user?.lastName].filter(Boolean).join(' ') || null,

@@ -4,6 +4,11 @@ import { countWelcomeTierPurchases } from '../discount/welcome-tier.count';
 import { welcomeTierForPriorPaidCount } from '../discount/welcome-tier.rules';
 import { PrismaService } from '../shared/prisma/prisma.service';
 import { SmsTextService } from '../shared/sms/sms-text.service';
+import {
+  captureSnappFinance,
+  financeSettings,
+  money,
+} from '../snapp-finance/snapp-finance.service';
 import { CreateOfflineSaleDto } from './dtos/create-offline-sale.dto';
 
 @Injectable()
@@ -38,7 +43,10 @@ export class OfflineSaleService {
         });
       }
 
-      const priorPurchases = await countWelcomeTierPurchases(this.prisma, user.id);
+      const priorPurchases = await countWelcomeTierPurchases(
+        this.prisma,
+        user.id,
+      );
       return { user, isNewAccount, priorPurchases };
     } catch (err) {
       this.logger.error(
@@ -80,7 +88,9 @@ export class OfflineSaleService {
         id: true,
         sku: true,
         productId: true,
-        product: { select: { id: true, title: true, costPrice: true, isDeleted: true } },
+        product: {
+          select: { id: true, title: true, costPrice: true, isDeleted: true },
+        },
       },
     });
     const variantById = new Map(variants.map((v) => [v.id, v]));
@@ -101,14 +111,28 @@ export class OfflineSaleService {
     );
     const discountAmount = dto.discountAmount ?? 0;
     if (discountAmount > totalAmount) {
-      throw new BadRequestException('مبلغ تخفیف نمی‌تواند بیشتر از جمع فروش باشد');
+      throw new BadRequestException(
+        'مبلغ تخفیف نمی‌تواند بیشتر از جمع فروش باشد',
+      );
     }
     const payableAmount = totalAmount - discountAmount;
     const commissionPercent = dto.commissionPercent ?? null;
     const commissionAmount = commissionPercent
       ? (payableAmount * commissionPercent) / 100
       : 0;
-    const netAmount = payableAmount - commissionAmount;
+    if (dto.paymentMethod === 'SNAPPPAY') {
+      if (!dto.soldAt) throw new BadRequestException('تاریخ پرداخت موفق اسنپ‌پی را وارد کنید');
+      const day = Math.floor((new Date(dto.soldAt).getTime() + 12600000) / 86400000);
+      if (day > Math.floor((Date.now() + 12600000) / 86400000)) throw new BadRequestException('تاریخ پرداخت نمی‌تواند آینده باشد');
+    }
+    const finance = await financeSettings(this.prisma);
+    const snappFeeAmount =
+      dto.paymentMethod === 'SNAPPPAY'
+        ? money(
+            (payableAmount * (dto.snappFeePercent ?? finance.feePercent)) / 100,
+          )
+        : 0;
+    const netAmount = payableAmount - commissionAmount - snappFeeAmount;
     const costOfGoods = dto.items.reduce((sum, item) => {
       const variant = variantById.get(item.productVariantId)!;
       return sum + item.quantity * Number(variant.product.costPrice);
@@ -134,9 +158,12 @@ export class OfflineSaleService {
         }
       }
 
-      return tx.offlineSale.create({
+      const created = await tx.offlineSale.create({
         data: {
           channel: dto.channel.trim(),
+          paymentMethod: dto.paymentMethod ?? 'CASH',
+          paymentReference: dto.paymentReference?.trim() || null,
+          snappFeeAmount,
           commissionPercent,
           discountAmount,
           totalAmount,
@@ -165,6 +192,13 @@ export class OfflineSaleService {
         },
         include: { items: true },
       });
+      if (created.paymentMethod === 'SNAPPPAY')
+        await captureSnappFinance(tx, `offline:${created.id}`, created.soldAt, {
+          feePercent: dto.snappFeePercent ?? finance.feePercent,
+          expectedAt: dto.snappExpectedAt,
+          reference: dto.paymentReference,
+        });
+      return created;
     });
 
     if (customer && dto.sendSms !== false) await this.sendThanksSms(customer);
@@ -201,7 +235,12 @@ export class OfflineSaleService {
           }
         : {}),
       ...(from || to
-        ? { soldAt: { ...(from ? { gte: from } : {}), ...(to ? { lte: to } : {}) } }
+        ? {
+            soldAt: {
+              ...(from ? { gte: from } : {}),
+              ...(to ? { lte: to } : {}),
+            },
+          }
         : {}),
     };
 
@@ -212,7 +251,10 @@ export class OfflineSaleService {
         orderBy: { soldAt: 'desc' },
         skip,
         take: limit,
-        include: { items: true, customer: { select: { mobile: true, name: true } } },
+        include: {
+          items: true,
+          customer: { select: { mobile: true, name: true } },
+        },
       }),
     ]);
 
@@ -223,13 +265,42 @@ export class OfflineSaleService {
   }
 
   async findOne(id: string) {
-    return this.prisma.offlineSale.findFirst({
+    const sale = await this.prisma.offlineSale.findFirst({
       where: { id, isDeleted: false },
-      include: { items: true, customer: { select: { mobile: true, name: true } } },
+      include: {
+        items: true,
+        customer: { select: { mobile: true, name: true } },
+      },
     });
+    const finance =
+      sale?.paymentMethod === 'SNAPPPAY'
+        ? await this.prisma.snappFinanceRecord.findUnique({
+            where: { sourceKey: `offline:${id}` },
+          })
+        : null;
+    return sale ? { ...sale, snappFinance: finance } : null;
   }
 
   async update(id: string, dto: CreateOfflineSaleDto) {
+    const original = await this.findOne(id);
+    if (!original) throw new BadRequestException('فروش پیدا نشد');
+    dto.paymentMethod ??=
+      original.paymentMethod as CreateOfflineSaleDto['paymentMethod'];
+    dto.snappFeePercent ??= original.snappFinance
+      ? Number(original.snappFinance.feePercent)
+      : undefined;
+    if (
+      original.paymentMethod === 'SNAPPPAY' &&
+      dto.paymentMethod !== 'SNAPPPAY' &&
+      (await this.prisma.snappFinanceReceipt.count({
+        where: { sourceKey: `offline:${id}`, isDeleted: false },
+      }))
+    ) {
+      throw new BadRequestException(
+        'ابتدا دریافت‌های مالی این فروش را اصلاح کنید',
+      );
+    }
+
     const variantIds = dto.items.map((i) => i.productVariantId);
     const variants = await this.prisma.productVariant.findMany({
       where: { id: { in: variantIds }, isDeleted: false },
@@ -237,7 +308,9 @@ export class OfflineSaleService {
         id: true,
         sku: true,
         productId: true,
-        product: { select: { id: true, title: true, costPrice: true, isDeleted: true } },
+        product: {
+          select: { id: true, title: true, costPrice: true, isDeleted: true },
+        },
       },
     });
     const variantById = new Map(variants.map((v) => [v.id, v]));
@@ -258,14 +331,28 @@ export class OfflineSaleService {
     );
     const discountAmount = dto.discountAmount ?? 0;
     if (discountAmount > totalAmount) {
-      throw new BadRequestException('مبلغ تخفیف نمی‌تواند بیشتر از جمع فروش باشد');
+      throw new BadRequestException(
+        'مبلغ تخفیف نمی‌تواند بیشتر از جمع فروش باشد',
+      );
     }
     const payableAmount = totalAmount - discountAmount;
     const commissionPercent = dto.commissionPercent ?? null;
     const commissionAmount = commissionPercent
       ? (payableAmount * commissionPercent) / 100
       : 0;
-    const netAmount = payableAmount - commissionAmount;
+    if (dto.paymentMethod === 'SNAPPPAY') {
+      if (!dto.soldAt) throw new BadRequestException('تاریخ پرداخت موفق اسنپ‌پی را وارد کنید');
+      const day = Math.floor((new Date(dto.soldAt).getTime() + 12600000) / 86400000);
+      if (day > Math.floor((Date.now() + 12600000) / 86400000)) throw new BadRequestException('تاریخ پرداخت نمی‌تواند آینده باشد');
+    }
+    const finance = await financeSettings(this.prisma);
+    const snappFeeAmount =
+      dto.paymentMethod === 'SNAPPPAY'
+        ? money(
+            (payableAmount * (dto.snappFeePercent ?? finance.feePercent)) / 100,
+          )
+        : 0;
+    const netAmount = payableAmount - commissionAmount - snappFeeAmount;
     const costOfGoods = dto.items.reduce((sum, item) => {
       const variant = variantById.get(item.productVariantId)!;
       return sum + item.quantity * Number(variant.product.costPrice);
@@ -311,10 +398,13 @@ export class OfflineSaleService {
         }
       }
 
-      return tx.offlineSale.update({
+      const result = await tx.offlineSale.update({
         where: { id },
         data: {
           channel: dto.channel.trim(),
+          paymentMethod: dto.paymentMethod ?? 'CASH',
+          paymentReference: dto.paymentReference?.trim() || null,
+          snappFeeAmount,
           commissionPercent,
           discountAmount,
           totalAmount,
@@ -343,6 +433,13 @@ export class OfflineSaleService {
         },
         include: { items: true },
       });
+      if (result.paymentMethod === 'SNAPPPAY')
+        await captureSnappFinance(tx, `offline:${result.id}`, result.soldAt, {
+          feePercent: dto.snappFeePercent ?? finance.feePercent,
+          expectedAt: dto.snappExpectedAt,
+          reference: dto.paymentReference,
+        });
+      return result;
     });
 
     // پیامک فقط وقتی می‌رود که فروش تازه به این خریدار وصل شده باشد.
@@ -364,6 +461,14 @@ export class OfflineSaleService {
   }
 
   async remove(id: string) {
+    if (
+      await this.prisma.snappFinanceReceipt.count({
+        where: { sourceKey: `offline:${id}`, isDeleted: false },
+      })
+    )
+      throw new BadRequestException(
+        'فروش دارای دریافت مالی است؛ ابتدا دریافت را اصلاح کنید',
+      );
     return this.prisma.$transaction(async (tx) => {
       const sale = await tx.offlineSale.findFirst({
         where: { id, isDeleted: false },

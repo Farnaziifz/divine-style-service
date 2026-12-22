@@ -9,6 +9,7 @@ import {
   IsNumber,
   IsOptional,
   IsString,
+  IsIn,
   Matches,
   Max,
   Min,
@@ -17,12 +18,33 @@ import {
 import { CreateOfflineSaleItemDto } from './create-offline-sale-item.dto';
 
 export class CreateOfflineSaleDto {
+  @IsOptional()
+  @IsIn(['CASH', 'CARD', 'SNAPPPAY'])
+  paymentMethod?: 'CASH' | 'CARD' | 'SNAPPPAY';
+
+  @IsOptional()
+  @IsString()
+  paymentReference?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(100)
+  snappFeePercent?: number;
+
+  @IsOptional()
+  @IsDateString()
+  snappExpectedAt?: string;
+
   @ApiProperty({ description: 'محل فروش (اینستاگرام، حضوری، ایونت ...)' })
   @IsNotEmpty()
   @IsString()
   channel: string;
 
-  @ApiPropertyOptional({ description: 'درصد کمیسیونی که به محل فروش داده می‌شود' })
+  @ApiPropertyOptional({
+    description: 'درصد کمیسیونی که به محل فروش داده می‌شود',
+  })
   @IsOptional()
   @Type(() => Number)
   @IsNumber()
@@ -54,7 +76,9 @@ export class CreateOfflineSaleDto {
   })
   customerMobile?: string;
 
-  @ApiPropertyOptional({ description: 'نام خریدار (برای حساب جدید و متن پیامک)' })
+  @ApiPropertyOptional({
+    description: 'نام خریدار (برای حساب جدید و متن پیامک)',
+  })
   @IsOptional()
   @IsString()
   customerName?: string;

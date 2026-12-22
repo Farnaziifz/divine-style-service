@@ -1,3 +1,4 @@
+import { financeSettings, money } from '../snapp-finance/snapp-finance.service';
 import {
   BadRequestException,
   Body,
@@ -89,13 +90,22 @@ export class OrderController {
     const total = this.toNumber(order.totalAmount);
     const discount = this.toNumber(order.discountAmount);
     const packaging = this.toNumber(order.packagingCost);
+    let snappFeeAmount = 0;
+    if (order.orderStatus !== OrderStatus.CANCELED && order.payments?.some((p: any) => p.provider === 'SNAPPPAY' && p.status === 'PAID' && !p.isDeleted)) {
+      const [record, settings] = await Promise.all([
+        this.prisma.snappFinanceRecord.findUnique({ where: { sourceKey: `order:${order.id}` } }),
+        financeSettings(this.prisma),
+      ]);
+      snappFeeAmount = money(payable * Number(record?.feePercent ?? settings.feePercent) / 100);
+    }
     return {
       itemsQuantity: quantity,
       costOfGoods,
       packagingCostForProfit: packagingUnit * quantity,
+      snappFeeAmount,
       netProfit: order.orderStatus === OrderStatus.CANCELED
         ? 0
-        : payable - shipping - costOfGoods - packagingUnit * quantity,
+        : payable - shipping - costOfGoods - packagingUnit * quantity - snappFeeAmount,
       /** سهم کیف پول (در Order ذخیره نشده؛ از اختلاف مبالغ استخراج می‌شود) */
       walletApplied: Math.max(0, total - discount + shipping + packaging - payable),
     };

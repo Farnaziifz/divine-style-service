@@ -1,3 +1,4 @@
+import { captureSnappFinance } from '../snapp-finance/snapp-finance.service';
 import {
   BadRequestException,
   Body,
@@ -629,6 +630,10 @@ export class PaymentController {
               `Order ${orderCode}: gateway settled (txn ${refId}) but the order could not be settled or resurrected — needs manual reconciliation`,
             );
           }
+        }
+
+        if (settled && current.provider === 'SNAPPPAY') {
+          await captureSnappFinance(tx, `order:${orderId}`, new Date());
         }
 
         return {

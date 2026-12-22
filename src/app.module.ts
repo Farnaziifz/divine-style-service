@@ -28,6 +28,7 @@ import { EventModule } from './modules/event/event.module';
 import { StyleGameModule } from './modules/style-game/style-game.module';
 import { ClosetModule } from './modules/closet/closet.module';
 import { SnappSearchModule } from './modules/snapp-search/snapp-search.module';
+import { SnappFinanceModule } from './modules/snapp-finance/snapp-finance.module';
 
 @Module({
   imports: [
@@ -59,6 +60,7 @@ import { SnappSearchModule } from './modules/snapp-search/snapp-search.module';
     LoyaltyModule,
     TorobFeedModule,
     SnappSearchModule,
+    SnappFinanceModule,
     ReferralModule,
     WalletModule,
     EventModule,
