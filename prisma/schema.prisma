@@ -182,6 +182,9 @@ model Category {
   title       String
   slug        String     @unique
   description String?
+  seoHeading          String?
+  buyingGuide         String?
+  relatedArticleSlugs String[] @default([])
   image       String? // URL from MinIO
   parentId    String?    @db.Uuid
   parent      Category?  @relation("CategoryHierarchy", fields: [parentId], references: [id])

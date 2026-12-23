@@ -35,6 +35,9 @@ export class PrismaCategoryRepository implements ICategoryRepository {
       data: {
         title: data.title,
         description: data.description,
+        seoHeading: data.seoHeading,
+        buyingGuide: data.buyingGuide,
+        relatedArticleSlugs: data.relatedArticleSlugs ?? [],
         slug: data.slug,
         image: data.image,
         parentId: data.parentId,
@@ -100,6 +103,9 @@ export class PrismaCategoryRepository implements ICategoryRepository {
       data: {
         title: data.title,
         description: data.description,
+        seoHeading: data.seoHeading,
+        buyingGuide: data.buyingGuide,
+        relatedArticleSlugs: data.relatedArticleSlugs,
         slug: data.slug,
         image: data.image,
         parentId: data.parentId,

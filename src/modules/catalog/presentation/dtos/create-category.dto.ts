@@ -1,5 +1,7 @@
 import {
   IsInt,
+  IsArray,
+  MaxLength,
   IsNotEmpty,
   IsNumber,
   IsOptional,
@@ -9,6 +11,7 @@ import {
 } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
+import { Transform } from 'class-transformer';
 
 export class CreateCategoryDto {
   @ApiProperty()
@@ -20,6 +23,25 @@ export class CreateCategoryDto {
   @IsOptional()
   @IsString()
   description?: string;
+
+  @ApiPropertyOptional({ description: 'عنوان H1 صفحهٔ دسته‌بندی' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(180)
+  seoHeading?: string;
+
+  @ApiPropertyOptional({ description: 'راهنمای انتخاب و خرید، به صورت متن ساده' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(4000)
+  buyingGuide?: string;
+
+  @ApiPropertyOptional({ description: 'اسلاگ مقاله‌های مرتبط، جداشده با کاما' })
+  @IsOptional()
+  @Transform(({ value }) => typeof value === 'string' ? value.split(',').map((slug: string) => slug.trim()).filter(Boolean) : value)
+  @IsArray()
+  @IsString({ each: true })
+  relatedArticleSlugs?: string[];
 
   @ApiPropertyOptional()
   @IsOptional()
